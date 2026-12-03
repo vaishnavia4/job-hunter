@@ -106,6 +106,9 @@ def equivalent(found, expected):
         return False
     if nv == "checked" and ne in ("yes", "true", "checked", "i agree", "agree"):  # a ticked consent box (Greenhouse review)
         return True
+    # ... and the acceptance: "I accept text messages regarding this role from the recruiter." for an answer of "Yes"
+    if ne in ("yes", "checked", "i agree") and re.match(r"(yes\b[, ]*)?i (accept|agree|consent|acknowledge)\b", nv):
+        return True
     # consent dropdowns spell the refusal out: "I DO NOT consent to S&P Global using HiredScore ..." for an answer of "No"
     if ne in ("no", "no, i do not consent") and re.match(r"(no\b[, ]*)?i (do not|don't) (consent|agree)\b", nv):
         return True
@@ -115,6 +118,8 @@ def equivalent(found, expected):
     if re.match(r"\d{1,2}[.)]\s+\D", nv):  # numbered options: "1. Woman" (Cisco 2026-11-23)
         return equivalent(re.sub(r"^\d{1,2}[.)]\s+", "", nv), expected)
     if nv == ne or _canon(nv) == _canon(ne):
+        return True
+    if pnorm(nv) and pnorm(nv) == pnorm(ne):  # punctuation only: "(She, Her, Hers)" = "She/Her/Hers" (Fastly 2026-12-03)
         return True
     # decline variants: "I don't wish to answer" = "Decline to self-identify" = "Prefer not to say"
     if DECLINE_RX.search(nv) and DECLINE_RX.search(ne):
@@ -881,7 +886,9 @@ def final_review(ws, review):
         her_li = any(e.get("source") == "user_correction" and re.match(r"linked ?in\b", norm(str(e.get("answer", ""))))
                      and co_word and co_word in norm(str(e.get("example", ""))) and "hear" in norm(str(e.get("example", "")))
                      for e in (load_json(_ws_bank_path(ws), {}) or {}).get("answers", []))
-        if ((str(review.get("job_id", "")).startswith("li:") or her_li) and re.match(r"linked ?in\b", norm(str(m.get("found", ""))))
+        # her standing rule, recorded in the workspace bank ("how_heard_job_sites_ok"): any job-posting site is fine
+        any_site_ok = bool((load_json(_ws_bank_path(ws), {}) or {}).get("how_heard_job_sites_ok"))
+        if ((str(review.get("job_id", "")).startswith("li:") or her_li or any_site_ok) and re.match(r"linked ?in\b", norm(str(m.get("found", ""))))
                 and _canon(norm(str(m.get("expected", "")))) == "company careers website"):
             continue
         # long EEO paragraph naming several topics: accept the value when it is her correct answer for one of them
@@ -890,6 +897,11 @@ def final_review(ws, review):
             alts = [_lookup_one(ws, k, [str(m["found"])]) for k in ("What is your race/ethnicity?", "What is your gender?", "What is your veteran status?")]
             if any(x.get("status") == STATUS_OK and x.get("option") for x in alts):
                 continue
+        # the company's own domain as the source ("Nationwide.com" on Nationwide's form) is its careers site
+        dom = re.fullmatch(r"(?:careers?\.|jobs\.)?([a-z0-9&-]{3,30})\.(com|org|net)", norm(str(m.get("found", ""))))  # also "Careers.Homedepot.com"
+        if dom and _canon(norm(str(m.get("expected", "")))) == "company careers website" \
+                and dom.group(1) in re.sub(r"[^a-z0-9]", "", norm(company)):
+            continue
         problems.append(f"Mismatch '{m['label']}': page has {m.get('found')!r}, expected {m.get('expected')!r}")
     problems += review.pop("_emp_problems", [])
     # required employment fields that are empty: only the end date of a current role may stay empty

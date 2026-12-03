@@ -144,7 +144,9 @@ def _answer_post(ws):
     def post(path, req):
         ca = _company_answer(ws, req.get("q", "")) if path != "/save_review" else None
         if ca:
-            return {"question": req.get("q"), "question_id": "company_answer", "status": "ok", "answer": ca, "option": None,
+            opts_ = [str(o) for o in (req.get("options") or [])]
+            copt = next((o for o in opts_ if o.strip().lower() == ca.strip().lower()), None) or                 next((o for o in opts_ if o.strip().lower().startswith(ca.strip().lower())), None)
+            return {"question": req.get("q"), "question_id": "company_answer", "status": "ok", "answer": ca, "option": copt,
                     "confidence": 0.95, "source": "user_correction", "note": "company-specific answer"}
         pd = _prior_detail(ws, req.get("q", "")) if path != "/save_review" else None
         if pd:
@@ -359,6 +361,14 @@ WD_COMBO = r"""async (page) => {
 }"""
 
 
+WD_ERRORS = r"""async (page) => {
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  const errs = (await page.locator('[data-automation-id="errorMessage"]:visible, [role=alert]:visible, [data-automation-id*="error" i]:visible').allInnerTexts()).map(norm).filter(Boolean);
+  const step = norm(await page.locator('[data-automation-id="progressBarActiveStep"]').innerText().catch(() => ''));
+  return JSON.stringify({ step, errors: [...new Set(errs)].map(e => e.slice(0, 260)).slice(0, 8) });
+}"""
+
+
 def _wd_combo(ws, run):
     sd = _scripts(ws)
     exp_tpl = ws.root / "scripts" / "workday_experience.js"
@@ -535,9 +545,20 @@ def workday(ws, run, submit):
     _CRED.update(e=cred["email"], p=cred["password"])  # one server for the whole process; each job swaps in its own login
     _serve(CRED_PORT, _json_handler(get=lambda p: dict(_CRED)))
 
+    # A rerun continues where the form stands (Vaishnavi 2026-12-03: "it has been filling the same page 5-10 times"):
+    # if this job's tab already shows an application step, do not reload it - a reload throws away the answers on a
+    # page whose questions appear one at a time, and every one of them is then typed again.
+    cur = run.page(RUNNER / "wd_state.js") or {}
+    resume = bool(isinstance(cur, dict) and cur.get("step") and not cur.get("broken") and not cur.get("password_form")
+                  and not cur.get("submitted") and not cur.get("not_found"))
+    if resume:
+        run.note("continuing on the open page: " + str(cur.get("step"))[:60])
+
     # 0. is the posting still there?
-    run.page(goto=url, name="open posting")
-    s0 = run.page(RUNNER / "wd_state.js") or {}
+    s0 = cur if resume else {}
+    if not resume:
+        run.page(goto=url, name="open posting")
+        s0 = run.page(RUNNER / "wd_state.js") or {}
     if s0.get("not_found"):
         ws.set_fields(run.row["job_id"], status="closed", notes=((run.row.get("notes") or "") + " | posting closed (checked " + today() + ")").strip(" |"))
         return run.done("closed", detail="the posting no longer exists on the company site")
@@ -545,6 +566,8 @@ def workday(ws, run, submit):
     # 1. sign in (create the account + verify by email when the tenant is new)
     state = {}
     for attempt in range(4):
+        if resume:
+            break  # already signed in and on a step
         state = run.page(sd / "wd_auth.js", goto=url if attempt == 0 else None) or {}
         st = state.get("state") if isinstance(state, dict) else None
         run.note(f"auth: {st}")
@@ -606,12 +629,19 @@ def workday(ws, run, submit):
             run.note("step: " + ln.strip()[:40])
         if "AT REVIEW" in text or _needs(text) or re.search(r"NOT SET|NOT FOUND|FAILED|ERRORS(?!: none)|EMPTY REQUIRED: (?!none)|CLICKED BUT NOT SELECTED", text):
             break
+    page_errors = []
+    if "AT REVIEW" not in text and not _needs(text):
+        # stuck: read what the page itself says is wrong (Vaishnavi 2026-12-03: "refreshing the page without reading the errors")
+        pe = run.page(text=WD_ERRORS, name="errors") or {}
+        page_errors = (pe.get("errors") if isinstance(pe, dict) else None) or []
+        if page_errors:
+            run.note("page errors: " + " | ".join(page_errors)[:300])
     ticked = _ticked(text)
     if _needs(text):
         return run.done("needs_answers", questions=_needs(text), consents_ticked=ticked,
                         how="record each answer (record_answer / `jobhunter record`), then run apply again - it resumes on this step")
     if "AT REVIEW" not in text:
-        return run.done("needs_claude", detail=_tail(text), consents_ticked=ticked)
+        return run.done("needs_claude", detail=_tail(text), page_errors=page_errors, consents_ticked=ticked)
 
     # 4. read back the Review page and run the final check
     rv = run.page(text=_review_script(ws, "wd_review.js", run), name="review") or {}
@@ -664,6 +694,9 @@ def greenhouse(ws, run, submit):
     run.host = url.split("/")[2]
     fill = (sd / "gh_fill.js").read_text(encoding="utf8").replace("__RESUME__", str(run.resume).replace("\\", "/")) \
         .replace("__COVER__", str(run.cover).replace("\\", "/") if run.cover else "")
+    direct = run.work / "_gh_direct_url.txt"
+    if direct.exists():  # a rerun: go straight to the form already open in this job's tab (no reload, no refill)
+        url = direct.read_text(encoding="utf8").strip() or url
     r = run.page(text=fill, goto=url, name="fill", timeout=600, keep=True) or {}
     # some boards redirect the job link to the company's own careers page, where the form sits in a frame
     # (PathAI, SambaNova, Oscar Health): open Greenhouse's direct form for the same job instead
@@ -671,6 +704,7 @@ def greenhouse(ws, run, submit):
     if isinstance(r, dict) and not r.get("filled") and m and "embed/job_app" not in url:
         url = f"https://job-boards.greenhouse.io/embed/job_app?for={m.group(1)}&token={m.group(2)}"
         run.note("job link redirects to the company site: using the direct Greenhouse form")
+        direct.write_text(url, encoding="utf8")
         r = run.page(text=fill, goto=url, name="fill", timeout=600, keep=True) or {}
     if not isinstance(r, dict):
         return run.done("needs_claude", detail="unexpected fill output: " + str(r)[:300])
