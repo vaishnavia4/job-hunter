@@ -6,8 +6,7 @@
 3. writes ONE page, tracker.html in the workspace: totals, shortlisted jobs with their next step, rejected jobs with
    what to do better, applications in progress, jobs waiting on the user, and the queue
 
-The page is written as an HTML fragment (title + style + content, no <html>/<body> wrapper) so the same file opens in a
-browser and can be published as a claude.ai artifact unchanged.
+The page is a complete HTML document, so the same file opens in a browser and publishes as a claude.ai artifact unchanged.
 
 Rejection emails never give a reason, so "why" is inferred from patterns across all applications and is labelled
 as a hint whenever a group is small.
@@ -341,7 +340,11 @@ def _html(a, tips):
              + table(["Stage", "Company", "Role", "Location", "Posted pay", "Score"], rows_html, "The queue is empty.") + "</details>")
     P.append("</section></div>")
     P.append(f"<script>{JS}</script>")
-    return "\n".join(P) + "\n"
+    # a complete document: opens in a browser as a file and publishes as a claude.ai artifact unchanged
+    doc = "\n".join(P)
+    head, body = doc.split('<div class="page">', 1)
+    return ('<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            + head + '</head>\n<body>\n<div class="page">' + body + "\n</body>\n</html>\n")
 
 
 def daily(ws, days=21, read_mail=True, log=print):
