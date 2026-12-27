@@ -516,10 +516,43 @@ def _wd_combo(ws, run):
     pdf = str(run.resume).replace("\\", "/")
     allowed = master_skills(ws)
     req = _skills(run.folder, allowed if allowed else None)
-    exp = exp_tpl.read_text(encoding="utf8").replace("__RESUME__", pdf).replace("__SKILLS__", json.dumps(req))
+    exp = exp_text(exp_tpl.read_text(encoding="utf8"), ws.master() or {}).replace("__RESUME__", pdf).replace("__SKILLS__", json.dumps(req))
     tmp = run.work / "_exp.js"
     tmp.write_text(exp, encoding="utf8")
     return wd_combo_text(_fn(sd / "wd_myinfo.js"), _fn(tmp), _fn(sd / "wd_auto.js"), sorted(allowed), req, pdf)
+
+
+WD_WE_ANCHOR = "const WE = await pick(['Work Experience', 'Work History (Optional)', 'Work History']);"
+# Section titles differ per tenant ("Professional Experience" at NextGen was read as "no work-experience section"):
+# known names first, then any section group whose accessible name says experience / work / employment history.
+WD_WE_FIND = r"""const WE = await (async () => {
+    for (const n of ['Work Experience', 'Work History (Optional)', 'Work History']) if (await page.getByRole('group', { name: n, exact: true }).count()) return n;
+    const names = await page.locator('main [role=group], main fieldset').evaluateAll(gs => gs.map(g => {
+      const ids = (g.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
+      const lab = ids.map(i => (document.getElementById(i) || {}).textContent || '').join(' ') || g.getAttribute('aria-label') || ((g.querySelector('legend') || {}).textContent || '');
+      return { name: lab.replace(/\s+/g, ' ').trim(), auto: (g.getAttribute('data-automation-id') || '') + ' ' + ids.join(' ') };
+    }));
+    const ok = n => n && !/\d$/.test(n) && !/education|skill|language|website|social|certif|resume/i.test(n);
+    const hit = names.find(g => ok(g.name) && /^(professional |work |employment |relevant )?(experience|history|employment history)( \(optional\))?$/i.test(g.name))
+      || names.find(g => ok(g.name) && /work.?experience|workexperience|work.?history|employment/i.test(g.auto))
+      || names.find(g => ok(g.name) && /\b(experience|employment history|work history)\b/i.test(g.name));
+    return hit ? hit.name : 'Work Experience';
+  })();"""
+
+
+def exp_text(src, master):
+    """workday_experience.js with the plugin's fixes: (1) find the work-experience section whatever its title, (2) every
+    job's location comes from master_resume.json (the script / a saved draft held stale ones: Vel True 'Clanton, Alabama').
+    No-op for anchors that are not found."""
+    if WD_WE_ANCHOR in src:
+        src = src.replace(WD_WE_ANCHOR, WD_WE_FIND, 1)
+    key = lambda c: re.sub(r"[^a-z0-9]", "", re.split(r"\(|,| llc| inc", str(c or "").lower())[0])
+    locs = {key(e.get("company")): str(e.get("location") or "") for e in (master.get("experience") or []) if e.get("location")}
+
+    def fix(m):
+        loc = locs.get(key(m.group(2)))
+        return m.group(1) + _js(loc) + m.group(3) if loc else m.group(0)
+    return re.sub(r"(\{\s*t:\s*'[^']*',\s*c:\s*'((?:[^'\\]|\\.)*)',\s*l:\s*')(?:[^'\\]|\\.)*(')", fix, src)
 
 
 def start_formats(days=14):
