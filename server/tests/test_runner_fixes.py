@@ -588,3 +588,74 @@ def test_we_section_name_regex():
         assert js_rx.search(n), n
     for n in ("Education", "Work Experience 1"):
         assert not js_rx.search(n), n
+
+
+# ---------------------------------------------------------------- queue-fixes (2026-12-27)
+def test_semantic_relocation_option(ws):
+    answers.record(ws, "Are you located within 50 miles of one of our offices?", "No, but willing to relocate", source="user_correction")
+    o = answers.choose_option("No, but willing to relocate", ["Yes, I live nearby", "No - open to relocating", "No - remote only"])
+    assert o[0] == "No - open to relocating" and o[1].startswith("semantic:")
+    assert answers.choose_option("No, but willing to relocate", ["Yes", "No - remote only"])[0] is None
+    assert answers.choose_option("No, not willing to relocate", ["No - open to relocating", "No - not open to relocating"])[0] != "No - open to relocating"
+
+
+def test_semantic_source_option():
+    c = answers.choose_option
+    assert c("Company careers website", ["Job board", "Careers page", "Social media", "Other"])[0] == "Careers page"
+    assert c("Company careers website", ["LinkedIn", "Indeed", "Company Website", "Referral"])[0] == "Company Website"
+    assert c("Company careers website", ["Glassdoor", "Friend", "Other"])[0] == "Other"
+    assert c("Company careers website", ["Indeed", "Job board website", "Internet search"])[0] == "Internet search"
+
+
+def test_long_sponsorship_label_verify(ws):
+    p = ws.profile(); p.setdefault("work_authorization", {})["requires_sponsorship"] = True; save_json(ws.root / "profile" / "profile.json", p)
+    q = ("Will you now or might you in the future require sponsorship for employment visa status or immigration-related support from "
+         "Acme? (You should answer yes to this question if you currently hold or are seeking to work for Acme in any non-immigrant "
+         "status, such as F-1 CPT, F-1 OPT, F-1 STEM OPT, H-1B, J-1, L-1, O-1, TN, E-3 or any other nonimmigrant status requiring "
+         "employer support or assistance")
+    answers.record(ws, "Will you now or in the future require sponsorship?", "Yes, now", source="user_correction")
+    opts = ["No, I will not require sponsorship", "Yes, I may require sponsorship for employment"]
+    r = L(ws, q, opts)
+    assert r["option"] == "Yes, I may require sponsorship for employment"
+    v = answers.verify_form(ws, [{"label": q, "value": "Yes, I may require sponsorship for employment", "required": True}])
+    assert not v["mismatches"]
+    v = answers.verify_form(ws, [{"label": q, "value": "No, I will not require sponsorship", "required": True}])
+    assert v["mismatches"]
+
+
+def test_resolve_ats():
+    from jobhunter import autoapply as a
+    R = lambda **k: a.resolve_ats({"job_id": "x", **k})
+    assert R(url="https://www.example.com/careers/1?gh_jid=123")[0] == "greenhouse"
+    assert R(job_id="gh:beta:9", url="https://www.linkedin.com/jobs/view/1", ats="linkedin")[:2] == ("greenhouse", "https://job-boards.greenhouse.io/beta/jobs/9")
+    assert R(job_id="ab:org:5930fed9-c4f6-43c3-87be-3402c2c46489", url="https://org.example/careers?ashby_jid=5930fed9-c4f6-43c3-87be-3402c2c46489")[:2] \
+        == ("ashby", "https://jobs.ashbyhq.com/org/5930fed9-c4f6-43c3-87be-3402c2c46489")
+    assert R(url="https://org.example/careers?ashby_jid=abc", ats="other")[0] == "ashby" and R(url="https://org.example/careers?ashby_jid=abc")[2]
+    assert R(url="https://x.wd5.myworkdayjobs.com/en-US/ext/job/a_1", apply_url="https://www.linkedin.com/jobs/view/2")[0] == "workday"
+    assert R(url="https://jobs.lever.co/acme/123")[0] == "lever"
+    assert R(url="https://www.amazon.jobs/en/jobs/1")[0] == "amazon"
+    ats, _, why = R(url="https://www.linkedin.com/jobs/view/2", ats="linkedin-alert")
+    assert ats == "linkedin" and "LinkedIn" in why
+    assert "careers.acme.example" in R(url="https://careers.acme.example/job/1", ats="other")[2]
+
+
+def test_apply_queue_no_runner(ws):
+    from jobhunter import applyqueue
+    ws.save_tracker([
+        {"job_id": "li:1", "company": "A", "title": "A", "status": "tailored", "url": "https://www.linkedin.com/jobs/view/1", "ats": "linkedin"},
+        {"job_id": "am:1", "company": "Amazon", "title": "B", "status": "tailored", "url": "https://www.amazon.jobs/en/jobs/1", "ats": "amazon"},
+        {"job_id": "wk:1", "company": "C", "title": "C", "status": "tailored", "url": "https://jobs.workable.com/view/abc", "ats": "other"},
+        {"job_id": "x:1", "company": "D", "title": "D", "status": "tailored", "url": "https://d.example/careers/x?gh_jid=77", "ats": "other"},
+        {"job_id": "ab:e:1", "company": "E", "title": "E", "status": "tailored", "url": "https://jobs.ashbyhq.com/e/1", "ats": "ashby"},
+    ])
+    calls = []
+
+    def fake_apply(w, jid, submit=None):
+        calls.append(jid)
+        return {"status": "needs_claude", "detail": "unclear page"} if jid == "ab:e:1" else {"status": "ready"}
+    out = applyqueue.run(ws, apply_fn=fake_apply, log=lambda m: None, limit=2)
+    assert calls == ["x:1", "ab:e:1"]                    # only runner sites opened; skipped ones don't use up --limit
+    assert {i["job_id"] for i in out["skipped_no_runner"]} == {"li:1", "wk:1"}
+    assert all(i["reason"] for i in out["skipped_no_runner"])
+    assert [i["job_id"] for i in out["needs_claude"]] == ["am:1", "ab:e:1"]
+    assert not out["failed"] and out["counts"]["skipped_no_runner"] == 2
