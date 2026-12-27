@@ -676,6 +676,85 @@ def _fresh_date(answer, days=14):
     return None
 
 
+# ---------------------------------------------------------------- free text never gets a bare Yes/No
+YESNO_Q_RX = re.compile(r"^(are|do|does|did|have|has|had|will|would|can|could|is|was|were|should|may|might|shall|if|please confirm|confirm)\b"
+                        r"|\byes or no\b|\(y/n\)|\byes/no\b")
+FREE_TEXT_TOPICS = (
+    ("country", re.compile(r"\bcountry\b|\bnation\b")),
+    ("metro", re.compile(r"\bmetro(politan)?\b|nearest (major )?(city|metro|hub)|closest (major )?(city|metro)")),
+    ("city", re.compile(r"\bcity\b|\btown\b|where .{0,20}(located|based|live|reside)|\blocation\b")),
+    ("years", re.compile(r"\byears?\b.{0,30}\bexperience\b|how many years|\byrs\b")),
+)
+
+
+def free_text_answer(ws, prof, label):
+    """What a free-text / typeahead field asking for a place or a number gets instead of Yes/No.
+    -> (answer|None, source). city -> 'City, State'; metro -> personal.metro_area (none set -> ask);
+    country -> personal.country; years -> experience years from the profile / master resume."""
+    t = norm(label)
+    pers = prof.get("personal", {}) or {}
+    for topic, rx in FREE_TEXT_TOPICS:
+        if not rx.search(t):
+            continue
+        if topic == "country":
+            return (str(pers.get("country") or "United States"), "profile:personal.country")
+        if topic == "metro":
+            m = pers.get("metro_area")
+            m = m[0] if isinstance(m, list) and m else m
+            if m:
+                return str(m), "profile:personal.metro_area"
+            return None, None  # a suburb is not a metro: set personal.metro_area (e.g. "Denver, CO") in profile.json
+        if topic == "city":
+            alt = _lookup_main(ws, "Current location")
+            if alt.get("status") == STATUS_OK and not re.match(r"(yes|no)\b", norm(str(alt.get("answer") or ""))):
+                return str(alt["answer"]), alt.get("source") or "answer bank: current_location"
+            return (", ".join(x for x in (pers.get("city"), pers.get("state")) if x) or None, "profile:personal.city/state")
+        if topic == "years":
+            y = _skill_years(ws, label, prof)
+            if y in (None, ""):
+                exp = prof.get("experience", {}) or {}
+                y = exp.get("years_total")
+            if y in (None, ""):
+                y = ((ws.master() or {}).get("facts") or {}).get("years_experience")
+            m = re.search(r"\d+(\.\d+)?", str(y or ""))
+            return (m.group(0) if m else None, "profile:experience years")
+    return None, None
+
+
+# ---------------------------------------------------------------- work authorization for a country other than the US
+OTHER_COUNTRIES = ("canada", "mexico", "united kingdom", "uk", "england", "great britain", "britain", "ireland", "india",
+                   "germany", "france", "netherlands", "spain", "portugal", "poland", "italy", "sweden", "switzerland",
+                   "australia", "new zealand", "singapore", "japan", "china", "hong kong", "israel", "brazil", "argentina",
+                   "costa rica", "colombia", "philippines", "romania", "czech republic", "european union", "eu",
+                   "united arab emirates", "uae", "south africa", "korea", "taiwan", "malaysia")
+US_RX = re.compile(r"\bunited states\b|\bu\.s\.(a\.)?|\busa\b|\b(in|the|within) (the )?us\b|\bus (citizen|work|based|person|employer)|\bamerica\b")
+
+
+def foreign_country(text):
+    """The non-US country a work-authorization question is about ('authorized to work in Canada'), else None."""
+    t = norm(text)
+    hits = [c for c in OTHER_COUNTRIES if re.search(r"(?<![a-z])" + re.escape(c) + r"(?![a-z])", t)]
+    if not hits or US_RX.search(t):
+        return None
+    return hits[0]
+
+
+def foreign_auth_answer(prof, text):
+    """'Are you authorized to work in Canada?' is not the US question: Yes only for her citizenship country;
+    'require sponsorship to work in Canada?' -> Yes unless it is her citizenship country. None when not applicable."""
+    country = foreign_country(text)
+    if not country or not has_work_auth_context(text):
+        return None
+    t = norm(text)
+    cit = norm(str((prof.get("work_authorization", {}) or {}).get("citizenship") or ""))
+    home = bool(cit) and (country in cit or cit in country)
+    if re.search(r"sponsor|visa|work permit", t):
+        return "No" if home else "Yes"
+    if re.search(r"authori[sz]ed|eligible|legally|right to work|permitted to work", t):
+        return "Yes" if home else "No"
+    return None
+
+
 def lookup(ws, question_text, options=None):
     """Best answer for a question label (see _lookup_main), then meaning-based corrections:
     location fields never get Yes/No, Yes/No location questions come from the profile city/state, work-authorization
@@ -683,6 +762,15 @@ def lookup(ws, question_text, options=None):
     ws = ws if isinstance(ws, Workspace) else Workspace(ws)
     prof = ws.profile() or {}
     text = str(question_text or "")
+    same_q = lambda: [a for a in load_answers(ws).get("answers", []) if a.get("source") in ("user_correction", "user_filled")
+                      and pnorm(a.get("example", "")) == pnorm(text)]
+    # work authorization for ANOTHER country ("authorized to work in Canada?") never gets the US answer
+    fa = foreign_auth_answer(prof, text)
+    if fa and not same_q():
+        res = {"question": question_text, "question_id": "work_auth_other_country", "status": STATUS_OK, "answer": fa,
+               "option": None, "confidence": 0.85, "source": "profile:work_authorization.citizenship",
+               "note": f"question is about {foreign_country(text)}, not the US: answered from citizenship"}
+        return _with_option(res, options, None, "")
     # Yes/No "are you located in <place>?": the profile decides, unless the user answered this very question
     loc = location_question_answer(prof, text)
     if loc:
@@ -719,6 +807,23 @@ def lookup(ws, question_text, options=None):
             elif why is not None and res.get("option") and CITIZEN_OPT_RX.search(norm(res["option"])):
                 res.update(status=ASK, option=None, confidence=0.2,
                            note=(res.get("note") or "") + f" | '{res['option'][:60]}' says citizen/permanent resident - not true; ask the user ({why})")
+    # a free-text / typeahead field (no options) asking for a place or a number never gets a bare Yes/No
+    if not options and res.get("status") == STATUS_OK and norm(str(res.get("answer") or "")) in ("yes", "no") \
+            and not YESNO_Q_RX.search(norm(text)):
+        ans, src = free_text_answer(ws, prof, text)
+        if ans:
+            res = {**res, "answer": ans, "option": None, "source": src, "question_id": res.get("question_id"),
+                   "note": (res.get("note") or "") + " [free-text field: value, not Yes/No]"}
+        elif re.match(r"(what|which|where|how|when|who|name|list|enter|provide|specify)\b", norm(text)) or any(rx.search(norm(text)) for _, rx in FREE_TEXT_TOPICS):
+            res = {**res, "status": ASK, "answer": None, "confidence": 0.2,
+                   "note": (res.get("note") or "") + " | free-text field would get a bare Yes/No - ask the user"}
+    # an unanswered free-text field asking for a place or a number: the profile has it
+    if not options and res.get("status") == ASK and not YESNO_Q_RX.search(norm(text)) and len(norm(text)) < 80 \
+            and not is_ai_agent_question(text):
+        ans, src = free_text_answer(ws, prof, text)
+        if ans:
+            res = {**res, "status": STATUS_OK, "answer": ans, "source": src, "confidence": 0.8,
+                   "question_id": res.get("question_id") or "free_text_profile", "note": "free-text field filled from the profile"}
     # a stored start date that is already past / too close
     if res.get("status") == STATUS_OK and res.get("question_id") == "start_date" and not options:
         fresh = _fresh_date(res.get("answer"))

@@ -382,3 +382,61 @@ def test_gh_fill_optional_dates_guard():
         assert re.search(rx, lab, re.I)
     for lab in ("Start date", "When can you start?", "Current Company"):
         assert not re.search(rx, lab, re.I)
+
+
+# 16. free-text fields never get a bare Yes/No
+def test_free_text_never_bare_yes_no(ws):
+    bank = load_json(ws.profile_dir / "answer_bank.json")
+    # over-broad learned Yes answers that used to land in free-text boxes
+    bank["answers"] += [{"id": "x_city", "patterns": ["(?=.*\\bcity)(?=.*\\blocated)"], "source": "user_correction", "answer": "Yes", "example": "Is the city you are located in within 50 miles?"},
+                        {"id": "x_years", "patterns": ["(?=.*\\byears)(?=.*\\bexperience)"], "source": "user_correction", "answer": "Yes", "example": "Do you have 5+ years experience?"},
+                        {"id": "x_country", "patterns": ["(?=.*\\bcountry)(?=.*\\bwhat)"], "source": "user_correction", "answer": "Yes", "example": "x"}]
+    save_json(ws.profile_dir / "answer_bank.json", bank)
+    p = ws.profile()
+    p["experience"] = {"years_total": 7}
+    save_json(ws.profile_dir / "profile.json", p)
+    assert L(ws, "What city are you located in?")["answer"].lower().startswith("lakewood")
+    assert L(ws, "Years of experience")["answer"] == "7"
+    assert L(ws, "What country are you located in?")["answer"] == "United States"
+    # the Yes/No question itself keeps its Yes
+    assert L(ws, "Do you have 5+ years experience?")["answer"] == "Yes"
+
+
+def test_metro_from_profile(ws):
+    assert L(ws, "Nearest metro area")["status"] != "ok" or L(ws, "Nearest metro area")["answer"] not in ("Yes", "No")
+    p = ws.profile()
+    p["personal"]["metro_area"] = "Denver, CO"
+    save_json(ws.profile_dir / "profile.json", p)
+    assert L(ws, "Nearest metro")["answer"] == "Denver, CO"
+
+
+# 17. other-country work authorization
+def test_other_country_work_auth(ws):
+    p = ws.profile()
+    p["work_authorization"]["citizenship"] = "India"
+    save_json(ws.profile_dir / "profile.json", p)
+    assert L(ws, "Are you legally authorized to work in Canada?", ["Yes", "No"])["option"] == "No"
+    assert L(ws, "Will you require visa sponsorship to work in Canada?", ["Yes", "No"])["option"] == "Yes"
+    assert L(ws, "Are you authorized to work in India?", ["Yes", "No"])["option"] == "Yes"
+    assert L(ws, "Are you legally authorized to work in the United States?", ["Yes", "No"])["option"] == "Yes"
+    assert answers.foreign_country("Are you authorized to work in Canada? Let us know.") == "canada"
+    assert answers.foreign_country("Are you authorized to work in the US or Canada?") is None
+
+
+# 18. previously applied: from the tracker
+def test_prior_application_from_tracker(ws):
+    from jobhunter import autoapply
+    ws.save_tracker([{"job_id": "a1", "company": "Acme, Inc.", "title": "SRE", "status": "applied", "date_applied": "2026-12-01"},
+                     {"job_id": "a2", "company": "Acme Inc", "title": "Cloud", "status": "tailored"},
+                     {"job_id": "b1", "company": "Beta", "title": "SRE", "status": "tailored"}])
+    post = autoapply._answer_post(ws)
+    autoapply._CTX.clear(); autoapply._CTX.update(company="Acme Inc", job_id="a2")
+    r = post("/lookup", {"q": "Previously applied to this company?", "options": ["Yes", "No"]})
+    assert (r["source"], r["option"]) == ("tracker", "Yes")
+    r = post("/lookup", {"q": "Have you applied to Acme before?", "options": ["I have applied before", "I have not previously applied"]})
+    assert r["option"] == "I have applied before" or r["answer"] == "Yes"
+    autoapply._CTX.clear(); autoapply._CTX.update(company="Beta", job_id="b1")
+    r = post("/lookup", {"q": "Have you ever applied to Beta?", "options": ["Yes", "No"]})
+    assert (r["source"], r["option"]) == ("tracker", "No")
+    assert autoapply._prior_application(ws, "Have you ever worked for or applied to Beta?") is None
+    autoapply._CTX.clear()

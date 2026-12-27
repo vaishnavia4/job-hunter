@@ -96,15 +96,27 @@ def _json_handler(get=None, post=None):
 
 
 _CTX = {}
-PRIOR_APP_RX = re.compile("have you (ever |previously |already )?(applied|submitted an application)|previously applied (to|for|with)", re.I)
+PRIOR_APP_RX = re.compile(r"have you (ever |previously |already |recently )?(applied|submitted an application|interviewed)"
+                          r"|(previously|ever|already|recently) applied|applied (to|for|with) (us|[a-z0-9&.' -]{2,40}) (before|previously|in the past)"
+                          r"|prior application|previous(ly)? (submitted )?application|past application", re.I)
+# "Have you ever worked for or applied to X?" also asks about employment: not a tracker fact
+PRIOR_APP_EXCLUDE = re.compile(r"\b(worked|employed|employee|contractor|intern(ed)?|referred)\b", re.I)
+
+
+def _co_key(s):
+    return re.sub(r"\b(inc|llc|corp|corporation|co|company|ltd|plc|group|holdings|the|usa|us)\b|[^a-z0-9]", "", str(s or "").lower())
 
 
 def _prior_application(ws, label):
-    """'Have you ever applied to this company?' is a fact the tracker knows. -> (yes: bool, count) or None."""
-    if not PRIOR_APP_RX.search(label or "") or not _CTX.get("company"):
+    """'Have you ever applied to this company?' is a fact the tracker knows (data/tracker.csv): Yes when an earlier
+    row for the same company (normalized name) was applied, else No. -> (yes: bool, count) or None."""
+    if not PRIOR_APP_RX.search(label or "") or PRIOR_APP_EXCLUDE.search(label or "") or not _CTX.get("company"):
         return None
-    n = sum(1 for r in ws.load_tracker() if r["company"] == _CTX["company"] and r["job_id"] != _CTX.get("job_id")
-            and (r["status"] in ("applied", "rejected", "assessment", "interview", "offer") or r.get("date_applied")))
+    me = _co_key(_CTX["company"])
+    if not me:
+        return None
+    n = sum(1 for r in ws.load_tracker() if r["job_id"] != _CTX.get("job_id") and _co_key(r.get("company")) == me
+            and (r.get("status") in ("applied", "rejected", "assessment", "interview", "offer") or r.get("date_applied")))
     return n > 0, n
 
 
@@ -112,7 +124,7 @@ def _prior_detail(ws, label):
     """Follow-up to the prior-application question ("When and where?"): month, year and role of the last one."""
     if not re.match("(if (yes|so),? )?(please )?(tell us |specify |indicate )?when and where", (label or "").strip(), re.I) or not _CTX.get("company"):
         return None
-    prev = sorted((r for r in ws.load_tracker() if r["company"] == _CTX["company"] and r["job_id"] != _CTX.get("job_id") and r.get("date_applied")),
+    prev = sorted((r for r in ws.load_tracker() if _co_key(r.get("company")) == _co_key(_CTX["company"]) and r["job_id"] != _CTX.get("job_id") and r.get("date_applied")),
                   key=lambda r: r["date_applied"])
     if not prev:
         return None
@@ -156,6 +168,11 @@ def _answer_post(ws):
         if pa:
             want = "yes" if pa[0] else "no"
             opt = next((o for o in (req.get("options") or []) if str(o).strip().lower().startswith(want)), None)
+            if not opt and req.get("options"):  # "I have not previously applied" / "I have applied before"
+                neg = lambda o: bool(re.search(r"\b(not|never|no|haven't|have not)\b", str(o).lower()))
+                pick = [o for o in req["options"] if str(o).strip() and not answers.DECLINE_RX.search(str(o).lower())
+                        and neg(o) == (want == "no")]
+                opt = pick[0] if len(pick) == 1 else None
             if opt or not req.get("options"):
                 return {"question": req.get("q"), "question_id": "prior_application", "status": "ok", "answer": want.capitalize(),
                         "option": opt, "confidence": 0.95, "source": "tracker", "note": f"{pa[1]} earlier application(s) to this company in the tracker"}
