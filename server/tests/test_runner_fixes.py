@@ -727,3 +727,97 @@ def test_experience_location_readback(ws):
     assert len(probs) == 1 and "Clanton" in probs[0]
     assert any("Clanton" in p for p in answers.final_review(ws, {"company": "X", "fields": [], "page_text": page})["problems"])
     assert not answers.experience_location_problems(ws, page.replace("Clanton, Alabama", "Remote"))
+
+
+# ---------------------------------------------------------------- runner-fixes-4 (2026-12-27)
+def _needs_sponsor(ws):
+    p = ws.profile(); wa = p.setdefault("work_authorization", {})
+    wa.update(requires_sponsorship_now_or_future="Yes", unrestricted_authorization="No", authorized_to_work_in_us="Yes")
+    save_json(ws.root / "profile" / "profile.json", p)
+
+
+def test_permanent_authorization_is_no(ws):
+    _needs_sponsor(ws)
+    for q in ("Are you permanently authorized to work in the United States?", "Do you have permanent work authorization in the U.S.?",
+              "Are you authorized to work in the US on a permanent basis?"):
+        r = L(ws, q, ["Yes", "No"])
+        assert r["question_id"] == "auth_unrestricted" and r["option"] == "No", (q, r)
+        assert answers.verify_form(ws, [{"label": q, "value": "Yes"}])["mismatches"]
+    assert L(ws, "Are you legally authorized to work in the United States?", ["Yes", "No"])["option"] == "Yes"
+
+
+def test_posting_blocker_skips(ws):
+    from jobhunter import autoapply as X, search
+    _needs_sponsor(ws)
+    rules = search.hard_skip_rules(ws, {})
+    assert search.hard_skip_reason(rules, "SRE", "Note: we can't sponsor or accept H-1B visas.")
+    assert search.hard_skip_reason(rules, "SRE", "Permanent work authorization required.")
+    assert not search.hard_skip_reason(rules, "SRE", "We sponsor H-1B visas.")
+    f = ws.root / "applications" / "Acme_SRE"; f.mkdir(parents=True)
+    (f / "JD.md").write_text("Great role. Candidates must have permanent work authorization in the US.", encoding="utf8")
+    assert "permanent" in X._posting_blocker(ws, {"job_id": "x"}, f)
+    (f / "JD.md").write_text("Great role. We sponsor visas.", encoding="utf8")
+    assert X._posting_blocker(ws, {"job_id": "x"}, f) is None
+
+
+def test_consent_policy_and_tick(ws):
+    p = ws.profile(); p["consent_policy"] = {"terms_and_conditions": "preauthorized"}; save_json(ws.root / "profile" / "profile.json", p)
+    r = L(ws, "I consent to the processing of my personal data for recruitment purposes")
+    assert r["status"] == "ok" and r["tick"] and r["source"] == "consent_policy"
+    assert L(ws, "Please review our privacy notice and confirm", ["Confirm"])["option"] == "Confirm"
+    for q in ("I consent to Acme using AI tools to screen my application", "I agree to the Mutual Arbitration Agreement",
+              "I agree to receive marketing emails"):
+        assert L(ws, q).get("source") != "consent_policy", q
+    p["consent_policy"] = {"terms_and_conditions": "ask"}; save_json(ws.root / "profile" / "profile.json", p)
+    assert L(ws, "I consent to the processing of my personal data for recruitment purposes").get("source") != "consent_policy"
+    # a bank answer "I acknowledge" on a checkbox ticks it (no options) and keeps its text
+    answers.record(ws, "I have read the Candidate Privacy Notice", "I acknowledge")
+    r = L(ws, "I have read the Candidate Privacy Notice")
+    assert r["answer"] == "I acknowledge" and r.get("tick")
+
+
+def test_gh_fill_tick_patch():
+    from jobhunter import autoapply as X
+    src = "if (" + X.GH_TICK_OLD + ") { await l.click(); }"
+    assert X.GH_TICK_NEW in X.gh_fill_text(src)
+    ash = (Path(X.__file__).parent / "runner" / "ash_fill.js").read_text(encoding="utf8")
+    assert "a.tick ||" in ash
+
+
+def test_fallback_sources(ws):
+    _needs_sponsor(ws)
+    data = answers.load_answers(ws)
+    data.setdefault("answers", []).extend([
+        {"id": "custom_ex_zeta", "patterns": ["(?=.*\\bex)(?=.*\\bzeta)(?=.*\\bemployee)"], "source": "inferred", "answer": "No"},
+        {"id": "auth_unrestricted", "patterns": ["unrestricted"], "source": "inferred", "answer": "Yes"},
+        {"id": "essay_why_company", "patterns": ["(?=.*\\bwhy)(?=.*\\binterested)(?=.*\\briverco)"], "source": "claude_from_master",
+         "answer": "Because RiverCo ...", "note": "RiverCo"},
+        {"id": "custom_proudest", "patterns": ["(?=.*\\bproudest)(?=.*\\bachievement)"], "source": "claude_from_master", "answer": "ISO 27001 ..."},
+    ])
+    save_json(ws.profile_dir / "answer_bank.json", data)
+    try:
+        answers.CONTEXT["company"] = "Acme"
+        assert L(ws, "Are you an ex-Zeta employee?", ["Yes", "No"])["option"] == "No"
+        assert L(ws, "Do you have unrestricted authorization to work in the US?", ["Yes", "No"])["option"] == "No"   # never from inferred
+        assert L(ws, "What is your proudest achievement?")["answer"] == "ISO 27001 ..."
+        assert L(ws, "Why are you interested in this role at RiverCo?")["status"] == "GENERATE_ESSAY"   # written for RiverCo, not Acme
+        answers.CONTEXT["company"] = "RiverCo"
+        assert L(ws, "Why are you interested in this role at RiverCo?")["answer"] == "Because RiverCo ..."
+        assert L(ws, "Tell us about a time you automated a manual process.")["status"] == "GENERATE_ESSAY"
+    finally:
+        answers.CONTEXT["company"] = ""
+
+
+def test_essays_route_to_needs_claude(ws):
+    from jobhunter import autoapply as X
+
+    class R:
+        def __init__(s):
+            s.ws, s.row = ws, {"job_id": "j", "company": "Acme", "title": "SRE"}
+
+        def done(s, status, **kw):
+            return {"status": status, **kw}
+    r = X._needs_done(R(), [{"q": "Why do you want to work at Acme?", "status": "GENERATE_ESSAY"}], how="x")
+    assert r["status"] == "needs_claude" and r["essays"][0]["q"].startswith("Why")
+    r = X._needs_done(R(), [{"q": "Why do you want to work at Acme?", "status": "GENERATE_ESSAY"}, {"q": "T-shirt size", "status": "ASK_USER"}])
+    assert r["status"] == "needs_answers" and len(r["questions"]) == 1 and len(r["essays"]) == 1
