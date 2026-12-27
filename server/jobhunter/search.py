@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 import requests
 
+from .throttle import Backoff
 from .workspace import Workspace, load_json, save_json, today
 
 UA = {"User-Agent": "Mozilla/5.0 (job-hunter personal job search)"}
@@ -148,6 +149,22 @@ def _wd_age(posted_on):
     return int(m.group(1)) if m else None
 
 
+# Workday answers 429 to bursts: space calls per tenant, back off on 429, stop all Workday calls after repeated 429s
+WD_BACKOFF = Backoff(min_gap=1.5)
+
+
+def _wd_post(url, **kw):
+    r = WD_BACKOFF.call(lambda: requests.post(url, **kw), url)
+    r.raise_for_status()
+    return r
+
+
+def _wd_get_json(url):
+    r = WD_BACKOFF.call(lambda: requests.get(url, headers=UA, timeout=TIMEOUT), url)
+    r.raise_for_status()
+    return r.json()
+
+
 def fetch_workday(spec, cfg):
     """spec = 'tenant.wdN/SiteName' (from https://tenant.wdN.myworkdayjobs.com/SiteName)."""
     host, site = spec.split("/")
@@ -156,9 +173,8 @@ def fetch_workday(spec, cfg):
     api = f"{base}/wday/cxs/{tenant}/{site}"
     seen = {}
     for q in cfg.get("workday_queries") or ["analyst"]:
-        r = requests.post(f"{api}/jobs", json={"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": q},
-                          headers={**UA, "Accept": "application/json"}, timeout=TIMEOUT)
-        r.raise_for_status()
+        r = _wd_post(f"{api}/jobs", json={"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": q},
+                     headers={**UA, "Accept": "application/json"}, timeout=TIMEOUT)
         for p in r.json().get("jobPostings", []):
             seen.setdefault(p["externalPath"], p)
     for path, p in seen.items():
@@ -171,7 +187,7 @@ def fetch_workday(spec, cfg):
 
 def workday_detail(job):
     try:
-        d = get(job["_detail"])
+        d = _wd_get_json(job["_detail"])
         info = d.get("jobPostingInfo") or {}
         job["description"] = strip_html(info.get("jobDescription", ""))
         org = (d.get("hiringOrganization") or {}).get("name")
