@@ -281,10 +281,21 @@ def _match_any(patterns, text):
 def match_question(text):
     """Return the first canonical question whose patterns match the normalized label (or None)."""
     t = norm(text)
-    for q in _bank()["questions"]:
+    bank = _bank()
+    ctx = bank.get("work_auth_context")
+    for q in bank["questions"]:
         if _match_any(q["patterns"], t):
+            # single words ("unrestricted", "any employer") are work-authorization questions only in a work-auth
+            # context: "minimum age requirement for unrestricted employment" / "terminated by any employer" are not
+            if q.get("requires_context") and ctx and not (re.search(ctx, t, re.I) or re.search(ctx, pnorm(t), re.I)):
+                continue
             return q
     return None
+
+
+def has_work_auth_context(text):
+    ctx = _bank().get("work_auth_context")
+    return bool(ctx and re.search(ctx, norm(text), re.I))
 
 
 # ---------------------------------------------------------------- options
@@ -318,9 +329,16 @@ def _polarity(text):
     return 0
 
 
-def _conflicts(option, pol):
-    """True when `option` asserts the opposite of an answer with polarity `pol`."""
+NONVET_RX = re.compile(r"^(\d+ ?[-.)] ?)?((no,? )?(i am |i'm )?not a (protected )?veteran|no military service|(no,? )?i have not served|(no,? )?i did not serve|(no,? )?i do not identify as a (protected )?veteran|(i am )?not a veteran)")
+
+
+def _conflicts(option, pol, veteran=False):
+    """True when `option` asserts the opposite of an answer with polarity `pol`.
+    veteran=True: the answer is a not-a-veteran answer, so every option that asserts ANY veteran status conflicts
+    ("Veteran, just not protected", "I am a veteran, but not a protected veteran"; Dec 2026)."""
     n = norm(option)
+    if pol < 0 and veteran and re.search(r"\bveteran", n) and not NONVET_RX.search(n) and not DECLINE_RX.search(n):
+        return True
     if pol < 0:
         # "Veteran but Not a Protected Veteran" / "Protected Veteran" assert veteran status even though they contain
         # "not a protected veteran" (Danaher 2026-11-09 picked it for a non-veteran)
@@ -397,7 +415,8 @@ def choose_option(answer, options, hints=None, strategy=""):
             return o, "exact-normalized"
     # never consider an option that asserts the opposite of the answer (identify AS a veteran vs not a veteran)
     pol = _polarity(str(answer))
-    opts = [o for o in opts if not _conflicts(o, pol)] if pol else opts
+    vet = bool(re.search(r"veteran|military|\bserved?\b", na))
+    opts = [o for o in opts if not _conflicts(o, pol, vet)] if pol else opts
     # 2b. options that START with the answer (unique only)
     if na:
         starts = [o for o in opts if re.match(re.escape(na) + r"(\W|$)", norm(o))]
@@ -483,7 +502,183 @@ def _skill_years(ws, text, prof):
     return None
 
 
+# ---------------------------------------------------------------- location fields / location questions
+# A typeahead/location FIELD wants a place, never Yes/No ("Yes" typed into a location box became "Yessentuki, Russia").
+LOCATION_FIELD_RX = re.compile(
+    r"^(your |current |home |candidate |present )?(location|city|city of residence|location \(city\)|city,? state|city and state"
+    r"|city/state|location \(city, state\)|current city|current location)$"
+    r"|^where (are you|do you) (currently )?(located|based|live|reside)\b(?!.{0,20}\b(in|near|within)\b)")
+# A Yes/No question about living in a named place: answered from the profile city/state, not from a learned pattern
+LOC_Q_RX = re.compile(
+    r"^(are you|do you|will you be|is your (home|residence|primary residence))\b[^?]{0,30}?\b(currently )?"
+    r"(located|based|living|residing|live|reside|situated)\s+(in|near|within|around|close to|inside)\s+(?P<place>[^?]+)")
+US_STATES = {"alabama": "al", "alaska": "ak", "arizona": "az", "arkansas": "ar", "california": "ca", "colorado": "co",
+             "connecticut": "ct", "delaware": "de", "florida": "fl", "georgia": "ga", "hawaii": "hi", "idaho": "id",
+             "illinois": "il", "indiana": "in", "iowa": "ia", "kansas": "ks", "kentucky": "ky", "louisiana": "la",
+             "maine": "me", "maryland": "md", "massachusetts": "ma", "michigan": "mi", "minnesota": "mn",
+             "mississippi": "ms", "missouri": "mo", "montana": "mt", "nebraska": "ne", "nevada": "nv",
+             "new hampshire": "nh", "new jersey": "nj", "new mexico": "nm", "new york": "ny", "north carolina": "nc",
+             "north dakota": "nd", "ohio": "oh", "oklahoma": "ok", "oregon": "or", "pennsylvania": "pa",
+             "rhode island": "ri", "south carolina": "sc", "south dakota": "sd", "tennessee": "tn", "texas": "tx",
+             "utah": "ut", "vermont": "vt", "virginia": "va", "washington": "wa", "west virginia": "wv",
+             "wisconsin": "wi", "wyoming": "wy", "district of columbia": "dc"}
+OTHER_PLACES_RX = re.compile(
+    r"\b(nyc|new york|manhattan|brooklyn|san francisco|bay area|silicon valley|seattle|chicago|boston|los angeles|\bla\b metro"
+    r"|austin|atlanta|dallas|houston|miami|washington,? d\.?c|\bdc\b|philadelphia|phoenix|san diego|san jose|portland"
+    r"|minneapolis|detroit|charlotte|raleigh|nashville|pittsburgh|toronto|vancouver|montreal|london|dublin|berlin"
+    r"|amsterdam|paris|bangalore|bengaluru|hyderabad|india|canada|mexico|europe|uk|united kingdom)\b")
+
+
+def is_location_field(text):
+    return bool(LOCATION_FIELD_RX.search(norm(text).rstrip("?:. ").strip()))
+
+
+def _profile_place(prof):
+    pers = prof.get("personal", {}) or {}
+    state = norm(str(pers.get("state") or ""))
+    code = norm(str(pers.get("state_code") or US_STATES.get(state, "")))
+    return {"city": norm(str(pers.get("city") or "")), "state": state, "code": code,
+            "county": norm(str(pers.get("county") or "")).replace(" county", ""),
+            "metro": [norm(str(m)) for m in (pers.get("metro_area") if isinstance(pers.get("metro_area"), list)
+                                              else [pers.get("metro_area")]) if m],
+            "country": norm(str(pers.get("country") or ""))}
+
+
+def location_question_answer(prof, text):
+    """'Are you located in the NYC area?' -> 'No' for a Colorado profile; 'Yes' when the place names her city, state,
+    county or metro; None when the place cannot be decided from the profile (an office list, an unknown place)."""
+    t = norm(text)
+    if re.search(r"relocat|commut|willing|able to|open to|office|hub|one of|listed|following|this (role|position|job)", t):
+        return None
+    m = LOC_Q_RX.search(t)
+    if not m:
+        return None
+    place = " " + re.sub(r"[^a-z0-9 ]+", " ", m.group("place")) + " "
+    me = _profile_place(prof)
+    word = lambda w: bool(w) and re.search(r"(?<![a-z])" + re.escape(w) + r"(?![a-z])", place)
+    if not me["state"] and not me["city"]:
+        return None
+    if word(me["state"]) or (len(me["code"]) == 2 and re.search(r"(?<![a-z])" + me["code"] + r" (area|metro|region)?\s*$", place)):
+        return "Yes"
+    if any(word(s) for s in US_STATES if s != me["state"]):
+        return "No"
+    if word(me["city"]) or word(me["county"]) or any(word(x) for x in me["metro"]):
+        return "Yes"
+    if re.fullmatch(r"\s*(the )?(us|u s|usa|united states( of america)?)( area)?\s*", place) and me["country"] in ("", "us", "usa", "united states", "united states of america"):
+        return "Yes"
+    if OTHER_PLACES_RX.search(place):
+        return "No"
+    return None
+
+
+# ---------------------------------------------------------------- work-authorization multiple choice by meaning
+SPON_RX = re.compile(r"sponsor|\bvisa\b|h-?1b|\brenew|\btransfer|work permit")
+SPON_NEG_RX = re.compile(r"\b(not|no|without|never|don't|do not|doesn't|does not|won't|will not)\b[^.;]{0,40}\b(requir|need|sponsor)"
+                         r"|\bno (visa )?sponsorship|\bnot (currently )?(legally )?authori[sz]ed|\bunable to work|\bnot eligible")
+CITIZEN_OPT_RX = re.compile(r"\bcitizen|permanent resident|green card|lawful permanent|\blpr\b|asylee|refugee")
+
+
+def work_auth_pick(prof, label, options):
+    """Pick a multiple-choice work-authorization option by meaning (Intercom picked "citizen, permanent resident ...").
+    Only for statement lists (no option starts with Yes/No). Returns (option|None, reason) or (None, None) when the
+    rule does not apply."""
+    opts = [o for o in (options or []) if norm(o) and not PLACEHOLDER_RX.match(norm(o))]
+    if len(opts) < 1 or any(re.match(r"(yes|no)\b", norm(o)) for o in opts):
+        return None, None
+    if not any(SPON_RX.search(norm(o)) or CITIZEN_OPT_RX.search(norm(o)) for o in opts):
+        return None, None
+    if not (has_work_auth_context(label) or any(SPON_RX.search(norm(o)) for o in opts)):
+        return None, None
+    wa = prof.get("work_authorization", {}) or {}
+    need = norm(str(wa.get("requires_sponsorship_now_or_future") or "")).startswith("yes")
+    citizen = norm(str(wa.get("us_citizen") or "")).startswith("yes")
+    if not need or citizen:
+        return None, None  # the plain bank answer is right for people who need no sponsorship
+    spon = [o for o in opts if SPON_RX.search(norm(o)) and not SPON_NEG_RX.search(norm(o)) and not CITIZEN_OPT_RX.search(norm(o))]
+    if not spon:
+        return None, "no option says sponsorship is required"
+    if len(spon) == 1:
+        return spon[0], "work-auth: requires sponsorship"
+    rank = lambda o: (0 if re.search(r"h-?1b|transfer", norm(o)) or (re.search(r"\bnow\b|current", norm(o)) and "future" in norm(o))
+                      else 1 if re.search(r"\bnow\b|currently|immediate", norm(o)) else 2)
+    best = min(rank(o) for o in spon)
+    top = [o for o in spon if rank(o) == best]
+    return (top[0], "work-auth: requires sponsorship (ranked)") if len(top) == 1 else (None, "ambiguous:" + " | ".join(top))
+
+
+# ---------------------------------------------------------------- dates
+def start_date(days=14, fmt="%m/%d/%Y", today_=None):
+    """Earliest start date = today + notice period, in the form's format."""
+    from datetime import timedelta
+    return ((today_ or date.today()) + timedelta(days=days)).strftime(fmt)
+
+
+def _fresh_date(answer, days=14):
+    """A stored full date that is already too close / past ('12/17/2026' recorded in November) -> today + days, same format."""
+    from datetime import datetime as _dt
+    s = str(answer or "").strip()
+    for fmt in ("%m/%d/%Y", "%Y-%m-%d", "%m-%d-%Y", "%d/%m/%Y"):
+        try:
+            d = _dt.strptime(s, fmt).date()
+        except ValueError:
+            continue
+        floor = date.fromordinal(date.today().toordinal() + days)
+        return start_date(days, fmt) if d < floor else None
+    return None
+
+
 def lookup(ws, question_text, options=None):
+    """Best answer for a question label (see _lookup_main), then meaning-based corrections:
+    location fields never get Yes/No, Yes/No location questions come from the profile city/state, work-authorization
+    statement lists are picked by meaning, and stale stored start dates move to today + 14 days."""
+    ws = ws if isinstance(ws, Workspace) else Workspace(ws)
+    prof = ws.profile() or {}
+    text = str(question_text or "")
+    # Yes/No "are you located in <place>?": the profile decides, unless the user answered this very question
+    loc = location_question_answer(prof, text)
+    if loc:
+        same = [a for a in load_answers(ws).get("answers", []) if a.get("source") in ("user_correction", "user_filled")
+                and pnorm(a.get("example", "")) == pnorm(text)]
+        if not same:
+            res = {"question": question_text, "question_id": "location_question", "status": STATUS_OK, "answer": loc,
+                   "option": None, "confidence": 0.9, "source": "profile:personal.city/state",
+                   "note": "answered from the profile city/state"}
+            return _with_option(res, options, None, "")
+    res = _lookup_main(ws, question_text, options)
+    # a location / typeahead field wants a place, never Yes/No
+    if is_location_field(text) and re.fullmatch(r"(yes|no)\b.*", norm(str(res.get("answer") or ""))) and res.get("status") == STATUS_OK:
+        alt = _lookup_main(ws, "Current location", options)
+        if alt.get("status") == STATUS_OK and not re.match(r"(yes|no)\b", norm(str(alt.get("answer") or ""))):
+            alt.update(question=question_text, note=(alt.get("note") or "") + " [location field: place, not Yes/No]")
+            res = alt
+        else:
+            pers = prof.get("personal", {}) or {}
+            place = ", ".join(x for x in (pers.get("city"), pers.get("state")) if x)
+            res = {"question": question_text, "question_id": "current_location", "status": STATUS_OK if place else ASK,
+                   "answer": place or None, "option": None, "confidence": 0.8, "source": "profile:personal.city/state",
+                   "note": "location field: place, not Yes/No"}
+            res = _with_option(res, options, None, "") if place else res
+    # work-authorization statement lists: pick by meaning (never "citizen / permanent resident" for a visa holder)
+    if options and has_work_auth_context(text) or (options and any(SPON_RX.search(norm(str(o))) for o in options)):
+        keep = res.get("source") in ("user_correction", "user_filled") and str(res.get("option_match", "")).startswith("exact")
+        if not keep:
+            opt, why = work_auth_pick(prof, text, options)
+            if opt:
+                res.update(status=STATUS_OK, option=opt, answer=res.get("answer") or opt, option_match=why, confidence=0.9,
+                           question_id=res.get("question_id") or "work_auth_choice", source=res.get("source") or "profile:work_authorization",
+                           note=(res.get("note") or "") + " [work-auth option chosen by meaning: requires sponsorship]")
+            elif why is not None and res.get("option") and CITIZEN_OPT_RX.search(norm(res["option"])):
+                res.update(status=ASK, option=None, confidence=0.2,
+                           note=(res.get("note") or "") + f" | '{res['option'][:60]}' says citizen/permanent resident - not true; ask the user ({why})")
+    # a stored start date that is already past / too close
+    if res.get("status") == STATUS_OK and res.get("question_id") == "start_date" and not options:
+        fresh = _fresh_date(res.get("answer"))
+        if fresh:
+            res.update(answer=fresh, note=(res.get("note") or "") + " [stored date was too close: today + 14 days]")
+    return res
+
+
+def _lookup_main(ws, question_text, options=None):
     """Best answer for a question label. Returns a dict with status/answer/option/confidence/source.
     A long label (question + explanation paragraph) that does not resolve is retried on its question sentence alone:
     words in the explanation can match an unrelated rule (Salesforce export-control question, 2026-11-16)."""
@@ -526,9 +721,17 @@ def _lookup_one(ws, question_text, options=None):
 
     # 1. learned answers (user corrections / user-filled) win
     learned = [a for a in bank_ws.get("answers", []) if a.get("source") in ("user_correction", "user_filled", "profile_fact") and a.get("patterns")]
+    canon = match_question(question_text)
     for a in reversed(learned):  # newest first
         if _match_any(a["patterns"], t):
-            q = match_question(question_text) or {}
+            if canon and a.get("id") != canon["id"] and pnorm(a.get("example", "")) != pnorm(question_text) and (
+                    all(re.fullmatch(r"\(\?=\.\*(\\b)?[^()]*\)", p or "") for p in a["patterns"])
+                    or (a.get("example") and has_work_auth_context(question_text) and not has_work_auth_context(a["example"]))):
+                # a one-word learned pattern ("located" from "Are you located in the US?") or a learned answer about
+                # something else ("What country are you located in?") must not answer a canonical question with
+                # another meaning ("legally authorized to work in the country where this role is located")
+                continue
+            q = canon or {}
             res.update(question_id=a.get("id") or q.get("id"), answer=a["answer"], source=a["source"], confidence=0.98,
                        status=TICK if a["answer"] == TICK else STATUS_OK, note=a.get("note", ""))
             hints = a.get("options_hint") or q.get("options_hint")
@@ -557,7 +760,12 @@ def _lookup_one(ws, question_text, options=None):
         return res
 
     # 2. workspace answer for this id (setup)
-    own = next((a for a in bank_ws.get("answers", []) if a.get("id") == q["id"]), None)
+    owns = [a for a in bank_ws.get("answers", []) if a.get("id") == q["id"] and a.get("answer") not in (None, "")]
+    own = owns[0] if owns else next((a for a in bank_ws.get("answers", []) if a.get("id") == q["id"]), None)
+    if q.get("newest_answer_wins") and len(owns) > 1:
+        # one personal answer whatever the wording (transgender / sexual orientation): the user's most recent
+        # answer for this topic wins over an older id-level entry ("No" from Nov, "I don't wish to answer" from Dec)
+        own = max(enumerate(owns), key=lambda ia: (str(ia[1].get("date") or ""), ia[0]))[1]
     hints = (own or {}).get("options_hint") or q.get("options_hint")
     if own and own.get("answer") not in (None, ""):
         ans = own["answer"]
@@ -608,7 +816,11 @@ def _with_option(res, options, hints, strategy):
 # ---------------------------------------------------------------- record
 def auto_pattern(question_text):
     words = [w for w in pnorm(question_text).split() if w not in STOP and len(w) > 2]
-    words = words[:6] or [re.escape(norm(question_text))]
+    if len(words) < 2:
+        # one remaining word ("Are you located in the US?" -> "located") would match every question containing it
+        # (it answered "Are you located in the NYC area?" with Yes): anchor the whole question instead
+        return "^" + re.escape(pnorm(question_text)) + "$"
+    words = words[:6]
     return "".join(rf"(?=.*\b{re.escape(w)})" for w in words)
 
 
@@ -720,9 +932,12 @@ def verify_form(ws, fields):
             # the stored answer maps to the page's option through the question's own options_hint.
             # Never generic - a hint fallback would accept "East Asian" for race (test_answers caught it 2026-11-09).
             out["ok"].append(label)
+        elif work_auth_pick(ws.profile() or {}, label, [str(value)])[0] == str(value):
+            # a work-authorization statement chosen by meaning ("... will require sponsorship"), read back without options
+            out["ok"].append(label)
         else:
             out["mismatches"].append({"label": label, "expected": expected, "found": value, "source": r["source"]})
-    out["pass"] = not (out["mismatches"] or out["missing_required"] or out["file_problems"] or out["unknown"])
+    out["pass"] =not (out["mismatches"] or out["missing_required"] or out["file_problems"] or out["unknown"])
     return out
 
 
@@ -749,6 +964,7 @@ def _flag_rules(prof):
     rules = [(r"\bi identify as (a|one or more)\b[^\n]{0,80}\bveterans?\b",  # not "I identify as a first-generation professional" (Gusto)
 "Veteran option 'I identify as a veteran...' is selected (should be a not-a-veteran / decline option)"),
              (r"\bveteran but not a protected veteran\b", "Veteran option 'Veteran but Not a Protected Veteran' is selected (she is not a veteran)"),
+             (r"\bveteran,? (just|but) not (a )?(protected|vevraa)\b", "Veteran option 'Veteran, just not protected' is selected (not a veteran)"),
              (r"\byes,? i have a disability\b", "Disability answered 'Yes, I have a disability'"),
              (r"\berror\b|\bmust not be empty\b|\binvalid\b", "The page shows an error / validation message")]
     if "arts" not in edu:

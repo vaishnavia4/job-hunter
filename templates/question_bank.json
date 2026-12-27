@@ -22,7 +22,8 @@
       "profile_key": "work_authorization.unrestricted_authorization",
       "options_hint": [],
       "option_strategy": "",
-      "notes": ""
+      "notes": "",
+      "requires_context": true
     },
     {
       "id": "candidate_ai_use_acknowledgement",
@@ -90,7 +91,10 @@
       "patterns": [
         "18 years",
         "age of 18",
-        "at least 18"
+        "at least 18",
+        "minimum (legal )?(working )?age( requirement)?",
+        "legal working age",
+        "of legal age to work"
       ],
       "type": "yes_no",
       "profile_key": "standard_answers.over_18",
@@ -111,7 +115,8 @@
       "profile_key": "work_authorization.status_choice",
       "options_hint": [],
       "option_strategy": "",
-      "notes": "Pick the option exactly as the user chose during setup."
+      "notes": "Pick the option exactly as the user chose during setup.",
+      "requires_context": true
     },
     {
       "id": "auth_any_employer",
@@ -125,7 +130,8 @@
       "profile_key": "work_authorization.authorized_for_any_employer",
       "options_hint": [],
       "option_strategy": "",
-      "notes": ""
+      "notes": "",
+      "requires_context": true
     },
     {
       "id": "auth_without_sponsorship",
@@ -139,7 +145,8 @@
       "profile_key": "work_authorization.authorized_without_sponsorship",
       "options_hint": [],
       "option_strategy": "",
-      "notes": ""
+      "notes": "",
+      "requires_context": true
     },
     {
       "id": "sponsorship_explanation",
@@ -290,7 +297,8 @@
       "profile_key": "work_authorization.authorized_to_work_in_us",
       "options_hint": [],
       "option_strategy": "",
-      "notes": ""
+      "notes": "",
+      "requires_context": true
     },
     {
       "id": "citizenship_countries",
@@ -700,7 +708,8 @@
       "profile_key": "eeo_voluntary.transgender",
       "options_hint": [],
       "option_strategy": "",
-      "notes": ""
+      "notes": "",
+      "newest_answer_wins": true
     },
     {
       "id": "sexual_orientation",
@@ -713,7 +722,8 @@
       "profile_key": "eeo_voluntary.sexual_orientation",
       "options_hint": [],
       "option_strategy": "",
-      "notes": ""
+      "notes": "",
+      "newest_answer_wins": true
     },
     {
       "id": "hispanic",
@@ -1555,5 +1565,7 @@
       "type": "choice",
       "profile_key": null
     }
-  ]
+  ],
+  "work_auth_context": "authori[sz]|sponsor|\\bvisa\\b|work permit|immigration|right to work|eligib\\w* (to|for) (work|employment)|employment eligibility|\\blegal(ly)?\\b|lawful|citizen|green card|permanent resident|h-?1b|\\bopt\\b|\\bead\\b|work status|work in the (u\\.?s|united states|country)",
+  "_note_work_auth_context": "Entries with requires_context=true match only when the label also has work-authorization wording (work_auth_context): 'unrestricted employment' in a minimum-age question and 'terminated by any employer' are not work-authorization questions (Dec 2026)."
 }
