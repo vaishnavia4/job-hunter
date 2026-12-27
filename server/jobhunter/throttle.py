@@ -74,8 +74,11 @@ def backoff_seconds(attempt, retry_after=None):
 class Backoff:
     """Thread-safe request policy for one search run: per-host spacing + 429 backoff + global stop."""
 
-    def __init__(self, min_gap=2.0, max_retries=MAX_RETRIES, global_stop=GLOBAL_STOP, sleep=time.sleep, now=time.monotonic):
+    def __init__(self, min_gap=2.0, max_retries=MAX_RETRIES, global_stop=GLOBAL_STOP, sleep=time.sleep, now=time.monotonic,
+                 jitter=0.0, shared=False):
+        """shared=True: one spacing for ALL hosts (overnight Workday search: >= min_gap..min_gap+jitter between any two calls)."""
         self.min_gap, self.max_retries, self.global_stop = min_gap, max_retries, global_stop
+        self.jitter, self.shared = jitter, shared
         self.sleep, self.now = sleep, now
         self.lock = threading.Lock()
         self.last = {}
@@ -85,7 +88,9 @@ class Backoff:
     def _space(self, host):
         with self.lock:
             t = self.now()
-            nxt = max(t, self.last.get(host, -1e9) + self.min_gap)
+            host = "*" if self.shared else host
+            gap = self.min_gap + (random.uniform(0, self.jitter) if self.jitter else 0)
+            nxt = max(t, self.last.get(host, -1e9) + gap)
             self.last[host] = nxt
         if nxt > t:
             self.sleep(nxt - t)

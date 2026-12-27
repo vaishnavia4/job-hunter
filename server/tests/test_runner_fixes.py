@@ -440,3 +440,34 @@ def test_prior_application_from_tracker(ws):
     assert (r["source"], r["option"]) == ("tracker", "No")
     assert autoapply._prior_application(ws, "Have you ever worked for or applied to Beta?") is None
     autoapply._CTX.clear()
+
+
+# A. overnight Workday-only search
+def test_backoff_shared_spacing():
+    from jobhunter import throttle
+    clock = {"t": 0.0}
+    slept = []
+    b = throttle.Backoff(min_gap=60, jitter=30, shared=True, sleep=lambda s: (slept.append(s), clock.__setitem__("t", clock["t"] + s)), now=lambda: clock["t"])
+    for host in ("a", "b", "c"):
+        b.call(lambda: _R(200), f"https://{host}.wd1.myworkdayjobs.com/x")
+    assert len(slept) == 2 and all(60 <= s <= 90 for s in slept)
+
+
+def test_run_fetch_only_and_exclude(monkeypatch):
+    from jobhunter import search
+    seen = []
+    monkeypatch.setitem(search.FETCHERS, "workday", lambda t, cfg: (seen.append(("workday", t)), [])[1])
+    monkeypatch.setitem(search.FETCHERS, "greenhouse", lambda t, cfg: (seen.append(("greenhouse", t)), [])[1])
+    comps = {"workday": ["acme.wd1/Ext"], "greenhouse": ["beta"]}
+    search.run_fetch(comps, {}, only_ats=["workday"])
+    assert seen == [("workday", "acme.wd1/Ext")]
+    seen.clear()
+    search.run_fetch(comps, {}, exclude_ats=["workday"])
+    assert seen == [("greenhouse", "beta")]
+
+
+def test_slow_mode_settings():
+    from jobhunter import search
+    b = search.slow_mode({})
+    assert b.shared and b.min_gap == 60 and b.jitter == 30 and search.WD_BACKOFF is b
+    search.WD_BACKOFF = search.Backoff(min_gap=1.5)

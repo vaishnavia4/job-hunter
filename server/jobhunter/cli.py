@@ -55,7 +55,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
     e = sub.add_parser("extract"); e.add_argument("path")
-    s = sub.add_parser("search"); s.add_argument("--limit", type=int); s.add_argument("--analyze-only", action="store_true"); s.add_argument("--dry-run", action="store_true"); s.add_argument("--exclude-ats", default=""); s.add_argument("--preferred-location", action="store_true")
+    s = sub.add_parser("search"); s.add_argument("--limit", type=int); s.add_argument("--analyze-only", action="store_true"); s.add_argument("--dry-run", action="store_true"); s.add_argument("--exclude-ats", default=""); s.add_argument("--preferred-location", action="store_true"); s.add_argument("--ats", default="", help="only these boards, e.g. workday"); s.add_argument("--slow", action="store_true", help="one Workday call every 60-90 s (overnight)")
     al = sub.add_parser("alerts"); al.add_argument("--days", type=int); al.add_argument("--dry-run", action="store_true")
     aj = sub.add_parser("add-job"); aj.add_argument("--url", required=True); aj.add_argument("--title", default=""); aj.add_argument("--company", default=""); aj.add_argument("--location", default=""); aj.add_argument("--description-file")
     ps = sub.add_parser("prescreen"); ps.add_argument("--dry-run", action="store_true")
@@ -107,7 +107,8 @@ def main(argv=None):
         print(extract.extract_text(a.path))
     elif a.cmd == "search":
         res = search.search(ws, limit=a.limit, analyze_only=a.analyze_only, dry_run=a.dry_run, log=lambda m: print(m, file=sys.stderr),
-                            exclude_ats=[x.strip() for x in a.exclude_ats.split(',') if x.strip()], preferred_location=a.preferred_location)
+                            exclude_ats=[x.strip() for x in a.exclude_ats.split(',') if x.strip()], preferred_location=a.preferred_location,
+                            only_ats=[x.strip().lower() for x in a.ats.split(',') if x.strip()], slow=a.slow)
         if not (a.dry_run or a.analyze_only):
             # free re-check of the new jobs, incl. application-form questions ("no visa sponsorship/transfer")
             ps = search.prescreen(ws)

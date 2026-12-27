@@ -596,9 +596,10 @@ class Scorer:
 
 
 # ---------------------------------------------------------------- run
-def run_fetch(companies, cfg, workers=16, exclude_ats=()):
+def run_fetch(companies, cfg, workers=16, exclude_ats=(), only_ats=()):
     skip = {a.lower() for a in exclude_ats}
-    tasks = [(ats, t) for ats, toks in companies.items() if ats in FETCHERS and ats not in skip for t in toks]
+    only = {a.lower() for a in only_ats}
+    tasks = [(ats, t) for ats, toks in companies.items() if ats in FETCHERS and ats not in skip and (not only or ats in only) for t in toks]
     jobs, status = [], {}
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {ex.submit(lambda a, t: list(FETCHERS[a](t, cfg)), a, t): (a, t) for a, t in tasks}
@@ -620,17 +621,34 @@ def validate_boards(ws: Workspace):
     return {"valid": len(status) - len(bad), "invalid": bad}
 
 
-def search(ws: Workspace, limit=None, analyze_only=False, dry_run=False, log=print, exclude_ats=(), preferred_location=False):
+def slow_mode(cfg):
+    """Overnight Workday search: one call at a time, 60-90 s apart (config: workday_slow_gap_seconds, default 60, plus
+    up to workday_slow_jitter_seconds, default 30), 429 backoff, stop after repeated 429s."""
+    global WD_BACKOFF
+    gap = float(cfg.get("workday_slow_gap_seconds") or 60)
+    WD_BACKOFF = Backoff(min_gap=gap, jitter=float(cfg.get("workday_slow_jitter_seconds", 30)), shared=True)
+    return WD_BACKOFF
+
+
+def search(ws: Workspace, limit=None, analyze_only=False, dry_run=False, log=print, exclude_ats=(), preferred_location=False,
+           only_ats=(), slow=False):
+    """only_ats=('workday',) searches just those boards; slow=True spaces every Workday call 60-90 s (overnight run).
+    The daily search can leave Workday out with exclude_ats=('workday',)."""
     cfg = ws.cfg("search", {})
     companies = {k: v for k, v in ws.cfg("companies", {}).items() if not k.startswith("_")}
     scorer = Scorer(ws)
-    raw, status = run_fetch(companies, cfg, exclude_ats=exclude_ats)
+    workers = 16
+    if slow:
+        slow_mode(cfg)
+        workers = 1
+        log("slow mode: one Workday call every %d-%d s" % (WD_BACKOFF.min_gap, WD_BACKOFF.min_gap + WD_BACKOFF.jitter))
+    raw, status = run_fetch(companies, cfg, workers=workers, exclude_ats=exclude_ats, only_ats=only_ats)
     boards_ok = sum(1 for v in status.values() if not isinstance(v, str))
     log(f"Fetched {len(raw)} postings from {boards_ok} boards")
 
     need = [j for j in raw if j["ats"] in DETAIL_FETCHERS and scorer.title_ok(j["title"])
             and (j.get("age_override") is None or j["age_override"] <= scorer.max_age)]
-    with ThreadPoolExecutor(max_workers=12) as ex:
+    with ThreadPoolExecutor(max_workers=1 if slow else 12) as ex:
         list(ex.map(lambda j: DETAIL_FETCHERS[j["ats"]](j), need))
 
     tracker = ws.load_tracker()
