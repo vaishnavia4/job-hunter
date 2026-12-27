@@ -278,6 +278,47 @@ def _match_any(patterns, text):
     return None
 
 
+# The employer of the form being filled / checked (set by autoapply.apply and final_review). Answer-bank entries with
+# "company": "plaid" (or a list) are used only for that employer.
+CONTEXT = {"company": ""}
+CO_SUFFIX_RX = re.compile(r"\([^)]*\)|\b(inc|llc|l\.l\.c|corp|corporation|co|company|ltd|plc|group|holdings|the|usa|us|na|n\.a)\b\.?")
+CO_GENERIC = {"american", "united", "first", "general", "national", "global", "international", "new", "north", "south", "east",
+              "west", "bank", "capital", "health", "data", "cloud", "digital", "technologies", "technology", "systems", "solutions"}
+
+
+def company_words(name):
+    return [w for w in re.findall(r"[a-z0-9&]+", CO_SUFFIX_RX.sub(" ", str(name or "").lower())) if w not in ("of", "and", "&")]
+
+
+def same_company(a, b):
+    """'Comcast' = 'Comcast (CC) of Willow Grove' = 'Comcast Corporation'; 'American Express' != 'American Airlines'."""
+    wa, wb = company_words(a), company_words(b)
+    if not wa or not wb:
+        return False
+    if "".join(wa) == "".join(wb):
+        return True
+    return wa[0] == wb[0] and len(wa[0]) >= 4 and wa[0] not in CO_GENERIC
+
+
+OFFICE_RX = re.compile(r"\b(office|offices|hq|headquarters|campus)\b", re.I)
+
+
+def _entry_usable(a, label, options=None):
+    """Company-specific answers stay with their company: an entry with "company" applies only to that employer; an
+    unscoped learned answer naming an office ("Seattle Office", recorded for Plaid) is used only for the employer its
+    note/example names."""
+    scope = a.get("company") or a.get("companies")
+    if scope:
+        scope = [scope] if isinstance(scope, str) else list(scope)
+        return bool(CONTEXT.get("company")) and any(same_company(c, CONTEXT["company"]) for c in scope)
+    if OFFICE_RX.search(str(a.get("answer") or "")):
+        # an office is one employer's: usable only when the entry's note/example names the employer being applied to
+        co = company_words(CONTEXT.get("company"))
+        said = set(re.findall(r"[a-z0-9&]+", (str(a.get("note") or "") + " " + str(a.get("example") or "")).lower()))
+        return bool(co) and co[0] in said and len(co[0]) >= 3
+    return True
+
+
 def match_question(text):
     """Return the first canonical question whose patterns match the normalized label (or None)."""
     t = norm(text)
@@ -767,6 +808,9 @@ def free_text_answer(ws, prof, label):
 
 
 FULL_ADDRESS_RX = re.compile(r"\baddress\b")
+# "how we should address you" / "address a conflict" / pronouns: the verb, never a postal address (Thyme Care 2026-12-27)
+ADDRESS_VERB_RX = re.compile(r"pronoun|\baddress(ed|ing)?\s+(you|him|her|them|me|a|an|the|this|these|those|issues?|challenges?|problems?|conflicts?|concerns?|gaps?)\b"
+                             r"|\b(to|should|would|we|they|i|you|be) address(ed)?\b|\bhow (to |we |should |would |do )?\w* ?address\b|\bbe addressed\b")
 ADDRESS_PART_RX = re.compile(r"e-?mail|\bweb|url|\bip\b|line ?[12]|street|apartment|\bapt\b|suite|unit|ship|billing|mailing address line"
                              r"|work address|employer|company|school|previous|prior|former|^(do|does|did|is|are|have|has|will|would|can)\b")
 
@@ -824,7 +868,7 @@ def lookup(ws, question_text, options=None):
     same_q = lambda: [a for a in load_answers(ws).get("answers", []) if a.get("source") in ("user_correction", "user_filled")
                       and pnorm(a.get("example", "")) == pnorm(text)]
     # an "Address" text box gets the whole address, not one part (Greenhouse got the ZIP only)
-    if not options and FULL_ADDRESS_RX.search(norm(text)) and not ADDRESS_PART_RX.search(norm(text)) and not same_q():
+    if not options and FULL_ADDRESS_RX.search(norm(text)) and not ADDRESS_PART_RX.search(norm(text)) and not ADDRESS_VERB_RX.search(norm(text)) and not same_q():
         full = full_address(prof)
         if full:
             return {"question": question_text, "question_id": "address_full", "status": STATUS_OK, "answer": full, "option": None,
@@ -982,7 +1026,7 @@ def _lookup_one(ws, question_text, options=None):
     learned = [a for a in bank_ws.get("answers", []) if a.get("source") in ("user_correction", "user_filled", "profile_fact") and a.get("patterns")]
     canon = match_question(question_text)
     for a in reversed(learned):  # newest first
-        if _match_any(a["patterns"], t):
+        if _match_any(a["patterns"], t) and _entry_usable(a, question_text, options):
             if canon and a.get("id") != canon["id"] and pnorm(a.get("example", "")) != pnorm(question_text) and (
                     all(re.fullmatch(r"\(\?=\.\*(\\b)?[^()]*\)", p or "") for p in a["patterns"])
                     or (a.get("example") and has_work_auth_context(question_text) and not has_work_auth_context(a["example"]))):
@@ -1096,7 +1140,7 @@ def _same_question(q, t, answer):
     return not prompt or len(t) <= 3 * max(len(prompt), 20)
 
 
-def record(ws, question_text, answer, source="user_correction", note="", options_hint=None, qid=None):
+def record(ws, question_text, answer, source="user_correction", note="", options_hint=None, qid=None, company=None):
     """Store/overwrite an answer. Learned entries (user_correction/user_filled) override everything for matching labels."""
     ws = ws if isinstance(ws, Workspace) else Workspace(ws)
     if is_ai_agent_question(question_text):
@@ -1113,7 +1157,8 @@ def record(ws, question_text, answer, source="user_correction", note="", options
     for a in answers:
         # reuse an existing learned entry only when it already holds the SAME answer; a different answer becomes a new
         # entry (lookup prefers the newest), so a look-alike question can never silently overwrite another answer
-        if a.get("source") == source and a.get("patterns") and _match_any(a["patterns"], t)                 and norm(str(a.get("answer", ""))) == norm(str(answer)):
+        if a.get("source") == source and a.get("patterns") and _match_any(a["patterns"], t) \
+                and norm(str(a.get("answer", ""))) == norm(str(answer)) and (a.get("company") or None) == (company or None):
             entry = a
             break
     if entry is None and source == "setup":
@@ -1127,6 +1172,8 @@ def record(ws, question_text, answer, source="user_correction", note="", options
                  example=question_text[:200])
     if options_hint:
         entry["options_hint"] = options_hint
+    if company:
+        entry["company"] = company
     save_json(_ws_bank_path(ws), data)
     return entry
 
@@ -1289,8 +1336,42 @@ def final_review(ws, review):
     fields = review.get("fields") or []
     files = [str(f) for f in (review.get("files") or [])]
     company = review.get("company", "")
+    prev_co, CONTEXT["company"] = CONTEXT.get("company", ""), company or CONTEXT.get("company", "")
+    try:
+        return _final_review(ws, review, company)
+    finally:
+        CONTEXT["company"] = prev_co
+
+
+def experience_location_problems(ws, page_text):
+    """Read-back of the work-experience blocks on a review page ('Company' / name / 'Location' / value lines): each
+    location must be the master resume's location for that employer (Comcast 2026-12-14 kept 'Clanton, Alabama')."""
+    lines = [ln.strip() for ln in str(page_text or "").splitlines() if ln.strip()]
+    exps = (ws.master() or {}).get("experience") or []
+    out = []
+    for i, ln in enumerate(lines[:-1]):
+        if ln.rstrip("*").strip().lower() != "company":
+            continue
+        name = norm(lines[i + 1])
+        e = next((e for e in exps if name and (norm(str(e.get("company", ""))) == name
+                                               or norm(str(e.get("company", ""))).startswith(name) or name.startswith(norm(str(e.get("company", "")))))), None)
+        if not e or not e.get("location"):
+            continue
+        j = next((k for k in range(i + 2, min(i + 8, len(lines) - 1)) if lines[k].rstrip("*").strip().lower() == "location"), None)
+        if j is None:
+            continue
+        got = lines[j + 1]
+        words = lambda x: set(re.findall(r"[a-z0-9]+", norm(x)))
+        if not words(got) <= words(e["location"]):  # 'Hyderabad' for 'Hyderabad, India' is fine; 'Clanton, Alabama' for 'Remote' is not
+            out.append(f"Work experience location for {e['company']} is {got!r}, master resume says {e['location']!r} - fix it")
+    return out
+
+
+def _final_review(ws, review, company):
+    fields = review.get("fields") or []
+    files = [str(f) for f in (review.get("files") or [])]
     prof = ws.profile() or {}
-    problems = []
+    problems = experience_location_problems(ws, review.get("page_text", ""))
     # the same file attached twice = an older upload the ATS kept (KLA 2026-11-09: previous job's same-named resume)
     dups = sorted({f for f in files if files.count(f) > 1})
     if dups:
