@@ -47,15 +47,64 @@ def _slot_ports(text):
 RUNNER = Path(__file__).resolve().parent / "runner"
 
 
+RUNNERS = ("workday", "greenhouse", "ashby")  # sites with a token-free runner
+ATS_HOSTS = (  # (url pattern, ats) - first match wins
+    (r"myworkdayjobs[.]com|myworkdaysite[.]com", "workday"),
+    (r"greenhouse[.]io|[?&]gh_jid=", "greenhouse"),
+    (r"ashbyhq[.]com|[?&]ashby_jid=", "ashby"),
+    (r"lever[.]co\b|[?&]lever-(source|origin)=", "lever"),
+    (r"amazon[.]jobs\b", "amazon"),
+    (r"linkedin[.]com", "linkedin"),
+    (r"workable[.]com", "workable"),
+    (r"smartrecruiters[.]com", "smartrecruiters"),
+    (r"icims[.]com", "icims"),
+    (r"rippling[.]com", "rippling"),
+    (r"successfactors|jobs[.]sap[.]com", "successfactors"),
+    (r"taleo[.]net", "taleo"),
+)
+
+
 def detect_ats(url):
     u = (url or "").lower()
-    if "myworkdayjobs.com" in u or "myworkdaysite.com" in u:
-        return "workday"
-    if "greenhouse.io" in u or "gh_jid=" in u:
-        return "greenhouse"
-    if "ashbyhq.com" in u:
-        return "ashby"
+    for rx, ats in ATS_HOSTS:
+        if re.search(rx, u):
+            return ats
     return "other"
+
+
+def resolve_ats(row):
+    """-> (ats, url, reason). Looks at apply_url, url and the job_id ('gh:<board>:<id>', 'ab:<org>:<uuid>') so jobs
+    tracked as ats=other / linkedin still go to a runner when the posting is really Greenhouse / Ashby / Workday.
+    reason explains why a job has no runner (ats not in RUNNERS)."""
+    urls = [u for u in (row.get("apply_url"), row.get("url")) if u]
+    found = [(detect_ats(u), u) for u in urls]
+    for ats, u in found:
+        if ats in RUNNERS:
+            if ats == "ashby" and "ashbyhq.com" not in u.lower():  # Ashby embedded on a company site (?ashby_jid=)
+                m = re.match(r"ab:([^:]+):([0-9a-f-]{20,})$", row.get("job_id") or "", re.I)
+                if not m:
+                    continue
+                u = f"https://jobs.ashbyhq.com/{m.group(1)}/{m.group(2)}"
+            return ats, u, ""
+    jid = row.get("job_id") or ""
+    m = re.match(r"gh:([^:]+):([0-9]+)$", jid)
+    if m:
+        return "greenhouse", f"https://job-boards.greenhouse.io/{m.group(1)}/jobs/{m.group(2)}", ""
+    m = re.match(r"ab:([^:]+):([0-9a-f-]{20,})$", jid, re.I)
+    if m:
+        return "ashby", f"https://jobs.ashbyhq.com/{m.group(1)}/{m.group(2)}", ""
+    ats = next((a for a, _ in found if a != "other"), None) or (row.get("ats") or "other").lower()
+    ats = "linkedin" if ats.startswith("linkedin") else ats
+    url = urls[0] if urls else ""
+    if ats == "ashby":
+        reason = "Ashby form embedded on the company site and the Ashby board name is unknown"
+    elif ats == "linkedin":
+        reason = "LinkedIn link only (discovery only, no company ATS link found)"
+    elif ats == "amazon":
+        reason = "amazon.jobs has its own account flow - browser tools"
+    else:
+        reason = f"no token-free runner for {ats if ats != 'other' else (url.split('/')[2] if url.count('/') >= 2 else 'this site')}"
+    return ats, url, reason
 
 
 # ---------------------------------------------------------------- local helper servers (127.0.0.1 only)
@@ -1072,9 +1121,11 @@ def apply(ws, target, submit=None):
         return run.done("error", detail="no Resume_*.pdf in the folder - run build first")
     if submit is None:
         submit = (prof.get("submit_policy") or {}).get("mode") == "auto_after_final_check"
-    ats = detect_ats(row.get("apply_url") or row.get("url"))
-    if ats == "other":
-        return run.done("needs_claude", detail=f"no token-free runner for this site yet ({row.get('ats')}): use the browser tools")
+    ats, url, why = resolve_ats(row)
+    if ats not in RUNNERS:
+        return run.done("needs_claude", detail=f"{why}: use the browser tools", ats=ats)
+    if url and url not in (row.get("apply_url"), row.get("url")):
+        run.row = {**row, "apply_url": url}  # in memory only (the real posting behind a company-site / LinkedIn link)
     missing = [f for f in (("wd_auth.js", "wd_myinfo.js", "wd_auto.js", "wd_review.js") if ats == "workday" else () if ats == "ashby" else ("gh_fill.js", "gh_review.js"))
                if not (_scripts(ws) / f).exists()]
     if missing:

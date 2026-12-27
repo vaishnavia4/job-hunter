@@ -44,7 +44,7 @@ def run(ws, limit=10, model="sonnet", submit=None, log=print, any_location=False
     ws = ws if isinstance(ws, Workspace) else Workspace(ws)
     cap = int((ws.cfg("search", {}) or {}).get("max_per_company_per_day") or 2)
     rows = ws.load_tracker()
-    cand = [r for r in rows if r["status"] in ("new", "tailored") and autoapply.detect_ats(r.get("apply_url") or r.get("url")) != "other"]
+    cand = [r for r in rows if r["status"] in ("new", "tailored") and autoapply.resolve_ats(r)[0] in autoapply.RUNNERS]
     # default: Colorado/remote first (her priority); any_location: best score and pay first, wherever the job is
     cand.sort(key=lambda r: (r["status"] != "tailored", 0 if any_location else _tier(r), -float(r.get("score") or 0), -_pay(r)))
     out, per_co, t0, cost = [], {}, time.time(), 0.0
