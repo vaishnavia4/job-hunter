@@ -69,8 +69,8 @@ def main(argv=None):
     b = sub.add_parser("build"); b.add_argument("folder"); b.add_argument("--level", choices=["auto", "low", "medium", "high"])
     st = sub.add_parser("set"); st.add_argument("job_id"); st.add_argument("fields", nargs="*")
     sub.add_parser("sync"); sub.add_parser("skills-gap"); sub.add_parser("stats")
-    an = sub.add_parser("answer"); an.add_argument("label"); an.add_argument("--options")
-    rc = sub.add_parser("record"); rc.add_argument("label"); rc.add_argument("answer"); rc.add_argument("--source", default="user_correction"); rc.add_argument("--hints"); rc.add_argument("--note", default="")
+    an = sub.add_parser("answer"); an.add_argument("label"); an.add_argument("--options"); an.add_argument("--company", default="", help="employer of the form (company-scoped answers)")
+    rc = sub.add_parser("record"); rc.add_argument("label"); rc.add_argument("answer"); rc.add_argument("--source", default="user_correction"); rc.add_argument("--hints"); rc.add_argument("--note", default=""); rc.add_argument("--company", default=None, help="this answer is for this employer only")
     vf = sub.add_parser("verify"); vf.add_argument("fields_json")
     fc = sub.add_parser("final-check"); fc.add_argument("review_json")
     sub.add_parser("selfcheck")
@@ -156,9 +156,10 @@ def main(argv=None):
     elif a.cmd == "stats":
         _p(ws.stats())
     elif a.cmd == "answer":
+        answers.CONTEXT["company"] = a.company
         _p(answers.lookup(ws, a.label, a.options.split("|") if a.options else None))
     elif a.cmd == "record":
-        _p(answers.record(ws, a.label, a.answer, a.source, a.note, a.hints.split("|") if a.hints else None))
+        _p(answers.record(ws, a.label, a.answer, a.source, a.note, a.hints.split("|") if a.hints else None, company=a.company))
     elif a.cmd == "verify":
         _p(answers.verify_form(ws, json.load(open(a.fields_json, encoding="utf-8"))))
     elif a.cmd == "cleanup":

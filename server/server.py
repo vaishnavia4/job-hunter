@@ -172,22 +172,25 @@ def stats(workspace: str = "") -> str:
 
 
 @mcp.tool()
-def lookup_answer(workspace: str = "", question_text: str = "", options: list[str] | None = None) -> str:
+def lookup_answer(workspace: str = "", question_text: str = "", options: list[str] | None = None, company: str = "") -> str:
     """Answer an application-form question from the user's answer bank. Call this for EVERY question before filling it.
     Pass the exact label text and, for dropdowns/radios, the list of visible option texts.
     status: ok (fill `option` if given, else `answer`) | ASK_USER (unknown: ask, then record_answer) |
     AMBIGUOUS_OPTIONS (several options fit: ask) | USER_MUST_TICK (legal attestation: user ticks it) |
-    GENERATE_ESSAY (write a truthful job-specific answer). Learned user corrections always win."""
+    GENERATE_ESSAY (write a truthful job-specific answer). Learned user corrections always win.
+    company = the employer of the form, so answers saved for one employer only are used only there."""
+    answers.CONTEXT["company"] = company or ""
     return _j(answers.lookup(_ws(workspace), question_text, options or None))
 
 
 @mcp.tool()
 def record_answer(workspace: str = "", question_text: str = "", answer: str = "", source: str = "user_correction",
-                  note: str = "", options_hint: list[str] | None = None) -> str:
+                  note: str = "", options_hint: list[str] | None = None, company: str = "") -> str:
     """Save an answer so the question is never asked (or gotten wrong) again. source: user_correction (the user changed
     or told you the answer), user_filled (the user filled it on the page themselves), setup (interview default).
-    options_hint = regexes, most specific first, used to pick the right dropdown option (e.g. ["south asian","indian"])."""
-    return _j(answers.record(_ws(workspace), question_text, answer, source, note, options_hint))
+    options_hint = regexes, most specific first, used to pick the right dropdown option (e.g. ["south asian","indian"]).
+    company = set it when the answer is right for this employer only (an office, a team, a site): never used elsewhere."""
+    return _j(answers.record(_ws(workspace), question_text, answer, source, note, options_hint, company=company or None))
 
 
 @mcp.tool()
