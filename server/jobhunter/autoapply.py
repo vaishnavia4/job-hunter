@@ -156,33 +156,51 @@ def _co_key(s):
     return re.sub(r"\b(inc|llc|corp|corporation|co|company|ltd|plc|group|holdings|the|usa|us)\b|[^a-z0-9]", "", str(s or "").lower())
 
 
+def _wd_tenant(url):
+    m = re.search(r"//([a-z0-9-]+)\.wd\d+\.myworkday(jobs|site)\.com", str(url or "").lower())
+    return m.group(1) if m else ""
+
+
+def _earlier_rows(ws):
+    """Other tracker rows for the employer being applied to: same company name ('Comcast' = 'Comcast (CC) of Willow
+    Grove', answers.same_company) or the same Workday tenant (comcast.wd5)."""
+    me, jid = _CTX.get("company"), _CTX.get("job_id")
+    rows = ws.load_tracker()
+    cur = next((r for r in rows if r["job_id"] == jid), {})
+    tenant = _wd_tenant(cur.get("apply_url") or cur.get("url"))
+    return [r for r in rows if r["job_id"] != jid and (answers.same_company(r.get("company"), me)
+            or (tenant and _wd_tenant(r.get("apply_url") or r.get("url")) == tenant))]
+
+
 def _prior_application(ws, label):
     """'Have you ever applied to this company?' is a fact the tracker knows (data/tracker.csv): Yes when an earlier
     row for the same company (normalized name) was applied, else No. -> (yes: bool, count) or None."""
     if not PRIOR_APP_RX.search(label or "") or PRIOR_APP_EXCLUDE.search(label or "") or not _CTX.get("company"):
         return None
-    me = _co_key(_CTX["company"])
-    if not me:
-        return None
-    n = sum(1 for r in ws.load_tracker() if r["job_id"] != _CTX.get("job_id") and _co_key(r.get("company")) == me
-            and (r.get("status") in ("applied", "rejected", "assessment", "interview", "offer") or r.get("date_applied")))
+    n = sum(1 for r in _earlier_rows(ws)
+            if r.get("status") in ("applied", "rejected", "assessment", "interview", "offer") or r.get("date_applied"))
     return n > 0, n
+
+
+WHEN_WHERE_RX = re.compile(r"(if (yes|so),? )?(please )?(tell us |specify |indicate |provide |list |share )?(the )?"
+                           r"(when and where|when and for which (role|position|job)|(date|when).{0,30}(position|role|job title)s?\b.{0,20}applied)", re.I)
 
 
 def _prior_detail(ws, label):
     """Follow-up to the prior-application question ("When and where?"): month, year and role of the last one."""
-    if not re.match("(if (yes|so),? )?(please )?(tell us |specify |indicate )?when and where", (label or "").strip(), re.I) or not _CTX.get("company"):
+    if not WHEN_WHERE_RX.match((label or "").strip()) or not _CTX.get("company"):
         return None
-    prev = sorted((r for r in ws.load_tracker() if _co_key(r.get("company")) == _co_key(_CTX["company"]) and r["job_id"] != _CTX.get("job_id") and r.get("date_applied")),
-                  key=lambda r: r["date_applied"])
+    prev = sorted((r for r in _earlier_rows(ws) if r.get("date_applied")), key=lambda r: r["date_applied"], reverse=True)
     if not prev:
         return None
-    r = prev[-1]
-    try:
-        when = datetime.strptime(r["date_applied"][:10], "%Y-%m-%d").strftime("%B %Y")
-    except ValueError:
-        when = r["date_applied"]
-    return f"{when}, online application for {r['title'].strip()}"
+    parts = []
+    for r in prev[:3]:  # newest first, at most 3
+        try:
+            when = datetime.strptime(r["date_applied"][:10], "%Y-%m-%d").strftime("%B %Y")
+        except ValueError:
+            when = r["date_applied"]
+        parts.append(f"{when}, online application for {r['title'].strip()}")
+    return "; ".join(parts)
 
 
 def _company_answer(ws, label):
@@ -1113,6 +1131,7 @@ def apply(ws, target, submit=None):
         return {"status": "error", **base, "detail": "no tailored application folder - tailor first"}
     run = Run(ws, row, folder)
     _CTX.clear()  # one process can apply to several jobs (apply-queue): nothing carries over
+    answers.CONTEXT["company"] = row["company"]  # company-scoped answer-bank entries
     _CTX.update(company=row["company"], job_id=row["job_id"],
                 salary_floor=answers.posted_salary_min(load_json(folder / "job.json", {}) or {}) or answers.posted_salary_min(row))
     run.resume = next(iter(sorted(folder.glob("Resume_*.pdf"))), None)
