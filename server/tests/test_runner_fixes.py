@@ -161,3 +161,208 @@ def test_stale_start_date_moves_forward(ws):
     assert r["answer"] == want
     assert answers._fresh_date((date.today() + timedelta(days=60)).strftime("%m/%d/%Y")) is None
     assert answers.start_date(14, "%Y-%m-%d", date(2026, 12, 26)) == "2027-01-09"
+
+
+# 6. salary floor from the posting
+def test_posted_salary_min():
+    assert answers.posted_salary_min({"salary": "$155,000-$185,000"}) == 155000
+    assert answers.posted_salary_min({"salary": "", "salary_text": "$150k - $190k"}) == 150000
+    assert answers.posted_salary_min({"salary_text": "$60 - $80 per hour"}) is None
+    assert answers.posted_salary_min({}) is None
+
+
+def test_salary_floor_raises_answer_and_bracket(ws):
+    r = L(ws, "What are your salary expectations?")
+    assert answers.apply_salary_floor(r, 155000)["answer"] == "155000"
+    assert answers.apply_salary_floor(r, 120000)["answer"] == "140000"   # never lower than the stored answer
+    opts = ["$100,000 - $125,000", "$125,000 - $150,000", "$150,000 - $175,000", "$175,000+"]
+    r = answers.apply_salary_floor(L(ws, "What are your salary expectations?", opts), 155000, opts)
+    assert r["option"] == "$150,000 - $175,000"
+    other = L(ws, "Are you located in the New York City area?", ["Yes", "No"])
+    assert answers.apply_salary_floor(other, 155000)["answer"] == "No"
+
+
+def test_final_check_salary_uses_floor(ws):
+    page = "Desired salary: 155000"
+    assert any("Salary on page" in p for p in answers._page_flags(ws.profile(), page))
+    assert not any("Salary on page" in p for p in answers._page_flags(ws.profile(), page, "155000"))
+
+
+# 7. Workday skills: master resume only
+def test_master_skills_and_filter(ws, tmp_path):
+    from jobhunter import autoapply
+    m = ws.master() or {}
+    m["skills"] = {"primary": {"Cloud": ["Microsoft Azure (primary)", "Amazon Web Services (AWS)", "GCP"],
+                               "IaC": ["Terraform", "Ansible"], "CI/CD": ["Argo CD / GitOps"]}, "secondary": ["Go"]}
+    save_json(ws.profile_dir / "master_resume.json", m)
+    allowed = autoapply.master_skills(ws)
+    for k in ("microsoft azure", "aws", "amazon web services", "terraform", "argo cd", "gitops", "go"):
+        assert k in allowed, k
+    for bad in ("go gauges", "gcp dataflow", "ansible tower", "aws vpn"):
+        assert autoapply.skill_key(bad) not in allowed
+    folder = tmp_path / "app"
+    folder.mkdir()
+    save_json(folder / "tailored.json", {"skills": {"Cloud": ["Microsoft Azure (primary)", "Kubernetes Operators"], "IaC": ["Terraform"]}})
+    assert autoapply._skills(folder, allowed) == ["Microsoft Azure", "Terraform"]
+
+
+def _node(code):
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    return subprocess.run(["node", "--input-type=module", "-e", code], capture_output=True, text=True, timeout=60)
+
+
+def test_wd_combo_text_is_valid_js(tmp_path):
+    from jobhunter import autoapply
+    s = autoapply.wd_combo_text("async (p) => []", "async (p) => ['100%']", "async (p) => 'AT REVIEW'", ["terraform"], ["Terraform"], "C:/x/Resume_A.pdf")
+    for k in ("__MYINFO__", "__EXP__", "__AUTO__", "__ALLOWED__", "__REQ__", "__RESUME__", "__RNAME__", "__START__"):
+        assert k not in s
+    f = tmp_path / "combo.mjs"
+    f.write_text("const f = (" + s + "\n);\n", encoding="utf-8")
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    r = subprocess.run(["node", "--check", str(f)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+
+
+def test_start_formats():
+    from jobhunter import autoapply
+    f = autoapply.start_formats()
+    d = date.today() + timedelta(days=14)
+    assert f["mmddyyyy"] == d.strftime("%m%d%Y") and f["iso"] == d.isoformat() and f["mdy"] == d.strftime("%m/%d/%Y")
+
+
+# 12. tab picker matches the job URL
+def test_job_key():
+    runner = (Path(__file__).resolve().parents[1] / "jobhunter" / "runner" / "jobkey.mjs").as_uri()
+    urls = ["https://t.wd5.myworkdayjobs.com/en-US/Ext/job/Denver/Cloud-Engineer_R123/apply",
+            "https://t.wd5.myworkdayjobs.com/en-US/Ext/job/Denver/Cloud-Engineer_R123/apply/applyManually?s=1",
+            "https://job-boards.greenhouse.io/acme/jobs/4412", ""]
+    r = _node(f"import {{ jobKey }} from '{runner}'; console.log(JSON.stringify({json.dumps(urls)}.map(jobKey)));")
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == ["Cloud-Engineer_R123", "Cloud-Engineer_R123", "jobs/4412", ""]
+
+
+# 13. prepare never reuses another job's folder
+def test_prepare_suffixes_folder_of_other_job(ws):
+    from jobhunter import applications
+    rows = [{"job_id": "wd:acme:R100", "company": "Acme", "title": "Cloud Engineer", "status": "applied", "url": "u1"},
+            {"job_id": "wd:acme:R200", "company": "Acme", "title": "Cloud Engineer", "status": "new", "url": "u2"}]
+    ws.save_tracker(rows)
+    for r in rows:
+        save_json(ws.jd / (r["job_id"].replace(":", "_") + ".json"), {"job_id": r["job_id"], "title": r["title"], "company": r["company"], "description": r["job_id"]})
+    f1 = applications.prepare(ws, "wd:acme:R100")
+    before = (f1 / "job.json").read_text(encoding="utf-8")
+    f2 = applications.prepare(ws, "wd:acme:R200")
+    assert f1 != f2 and f2.name.endswith("_R200")
+    assert (f1 / "job.json").read_text(encoding="utf-8") == before
+    assert load_json(f2 / "job.json")["job_id"] == "wd:acme:R200"
+    # the applied job's own folder is not rewritten either
+    save_json(ws.jd / "wd_acme_R100.json", {"job_id": "wd:acme:R100", "description": "CHANGED"})
+    applications.prepare(ws, "wd:acme:R100")
+    assert (f1 / "job.json").read_text(encoding="utf-8") == before
+
+
+def test_prepare_legacy_folder_owned_by_other_job_json(ws):
+    from jobhunter import applications
+    ws.save_tracker([{"job_id": "gh:acme:2", "company": "Acme", "title": "SRE", "status": "new", "url": "u"}])
+    legacy = ws.apps / "Acme_SRE"
+    legacy.mkdir(parents=True)
+    save_json(legacy / "job.json", {"job_id": "gh:acme:1"})
+    f = applications.prepare(ws, "gh:acme:2")
+    assert f.name == "Acme_SRE_2" and load_json(legacy / "job.json")["job_id"] == "gh:acme:1"
+
+
+# 14. mail scan ignores self-generated mails
+def test_self_generated_mail():
+    from jobhunter import responses
+    assert responses.is_self_generated({"addr": "workday@otp.workday.com"}, "Verify your candidate account")
+    assert responses.is_self_generated("noreply@acme.com", "Reset your password for your candidate account")
+    assert responses.is_self_generated("no-reply@greenhouse.io", "Security code for your application to Acme")
+    assert not responses.is_self_generated("recruiting@acme.com", "Next steps: schedule your interview")
+    assert not responses.is_self_generated("noreply@acme.com", "Please complete your assessment")
+
+
+def test_process_skips_self_generated(ws):
+    from datetime import datetime, timezone
+    from jobhunter import responses
+    ws.save_tracker([{"job_id": "wd:acme:R1", "company": "Acme", "title": "SRE", "status": "applied", "url": "https://acme.wd5.myworkdayjobs.com/x"}])
+    mail = {"message_id": "m1", "sender": responses.sender_info("Acme <acme@myworkday.com>"),
+            "subject": "Reset your password for your candidate account", "body": "reset your password", "when": datetime.now(timezone.utc)}
+    out = responses.process(ws, [mail], dry_run=True, state={})
+    assert out["processed"] == 0
+
+
+# 15. Workday throttle
+def test_wait_turn_spacing(ws):
+    from jobhunter import throttle
+    clock = {"t": 1000.0}
+    slept = []
+    sleep = lambda s: (slept.append(s), clock.__setitem__("t", clock["t"] + s))
+    now = lambda: clock["t"]
+    assert throttle.wait_turn(ws, "workday", 60, job="A", sleep=sleep, now=now) == 0
+    assert throttle.wait_turn(ws, "workday", 60, job="A", sleep=sleep, now=now) == 0   # same job: no wait
+    clock["t"] += 10
+    assert throttle.wait_turn(ws, "workday", 60, job="B", sleep=sleep, now=now) == 50
+    assert slept == [50]
+
+
+class _R:
+    def __init__(self, code, ra=None):
+        self.status_code, self.headers = code, ({"Retry-After": ra} if ra else {})
+
+
+def test_backoff_retries_then_succeeds():
+    from jobhunter import throttle
+    slept = []
+    b = throttle.Backoff(min_gap=0, sleep=slept.append, now=lambda: 0.0)
+    seq = iter([_R(429), _R(429, "100"), _R(200)])
+    assert b.call(lambda: next(seq), "https://acme.wd5.myworkdayjobs.com/x").status_code == 200
+    assert len(slept) == 2 and 15 <= slept[0] < 19 and slept[1] >= 100
+
+
+def test_backoff_global_stop():
+    from jobhunter import throttle
+    b = throttle.Backoff(min_gap=0, max_retries=1, global_stop=3, sleep=lambda s: None, now=lambda: 0.0)
+    for _ in range(2):
+        with pytest.raises(throttle.RateLimited):
+            b.call(lambda: _R(429), "https://a.wd1.myworkdayjobs.com/x")
+    assert b.stopped
+    with pytest.raises(throttle.RateLimited):
+        b.call(lambda: _R(200), "https://b.wd1.myworkdayjobs.com/x")
+
+
+# apply-queue
+def test_apply_queue(ws):
+    from jobhunter import applyqueue
+    t = date.today().isoformat()
+    ws.save_tracker([
+        {"job_id": "wd:acme:1", "company": "Acme", "title": "A", "status": "tailored", "url": "https://acme.wd5.myworkdayjobs.com/x/job/a_1", "score": "90"},
+        {"job_id": "gh:beta:1", "company": "Beta", "title": "B", "status": "tailored", "url": "https://job-boards.greenhouse.io/beta/jobs/1", "score": "50"},
+        {"job_id": "gh:beta:2", "company": "Beta", "title": "C", "status": "tailored", "url": "https://job-boards.greenhouse.io/beta/jobs/2", "score": "40"},
+        {"job_id": "gh:gamma:1", "company": "Gamma", "title": "D", "status": "applied", "url": "https://job-boards.greenhouse.io/gamma/jobs/1", "date_applied": t},
+        {"job_id": "wd:delta:1", "company": "Delta", "title": "E", "status": "tailored", "url": "https://delta.wd1.myworkdayjobs.com/x/job/e_1"},
+        {"job_id": "gh:beta:0", "company": "Beta", "title": "Z", "status": "applied", "url": "https://job-boards.greenhouse.io/beta/jobs/0", "date_applied": t},
+    ])
+    calls = []
+    results = {"gh:beta:1": {"status": "applied"}, "gh:beta:2": {"status": "needs_answers", "questions": [{"q": "Why us?"}]},
+               "wd:acme:1": {"status": "rate_limited", "detail": "429"}, "wd:delta:1": {"status": "applied"}}
+
+    def fake_apply(w, jid, submit=None):
+        calls.append(jid)
+        if results[jid]["status"] == "applied":
+            w.set_fields(jid, status="applied", date_applied=t)
+        return results[jid]
+    out = applyqueue.run(ws, apply_fn=fake_apply, log=lambda m: None)
+    assert calls == ["gh:beta:1", "wd:acme:1"]
+    assert "gh:beta:2" not in calls                      # Beta hit the 2-per-day cap after gh:beta:1
+    assert calls.index("wd:acme:1") > calls.index("gh:beta:1")   # Workday last
+    assert "wd:delta:1" not in calls                     # Workday stopped after the 429
+    assert [i["job_id"] for i in out["applied"]] == ["gh:beta:1"]
+    assert out["failed"][0]["status"] == "rate_limited"
+    assert {s["job_id"] for s in out["skipped"]} >= {"gh:beta:2", "wd:delta:1"}
+    assert "gh:gamma:1" not in calls

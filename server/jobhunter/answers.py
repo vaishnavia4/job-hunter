@@ -606,6 +606,55 @@ def work_auth_pick(prof, label, options):
     return (top[0], "work-auth: requires sponsorship (ranked)") if len(top) == 1 else (None, "ambiguous:" + " | ".join(top))
 
 
+# ---------------------------------------------------------------- salary floor from the posting
+def posted_salary_min(job):
+    """Lowest annual amount the posting states (job.json 'salary' / 'salary_text': '$155,000-$185,000', '$150k - $190k').
+    Hourly ranges and missing values -> None."""
+    for key in ("salary", "salary_text"):
+        s = str((job or {}).get(key) or "")
+        if not s.strip():
+            continue
+        if re.search(r"/\s*h(ou)?r\b|per hour|hourly|an hour", s, re.I):
+            continue
+        vals = []
+        for n, k in re.findall(r"\$?\s*(\d[\d,]*(?:\.\d+)?)\s*([kK])?\b", s):
+            try:
+                v = float(n.replace(",", "")) * (1000 if k else 1)
+            except ValueError:
+                continue
+            if 20000 <= v <= 2000000:
+                vals.append(int(v))
+        if vals:
+            return min(vals[:2])
+    return None
+
+
+def apply_salary_floor(res, floor, options=None, label=""):
+    """Desired-salary answer = max(stored answer, posting minimum): never ask for less than the posting's own floor
+    (the runner typed 140000 into postings whose range starts at 155k). Bracket lists get the bracket holding it."""
+    if not floor or res.get("status") != STATUS_OK:
+        return res
+    if res.get("question_id") != "desired_salary" and not (label and (match_question(label) or {}).get("id") == "desired_salary"):
+        return res
+    ans = str(res.get("answer") or "")
+    m = re.search(r"(\d[\d,]*)(\s*k)?", ans, re.I)
+    if not m:
+        return res
+    base = int(m.group(1).replace(",", "")) * (1000 if m.group(2) else 1)
+    if base >= floor:
+        return res
+    tok = (f"{floor // 1000}k" if m.group(2) else f"{floor:,}" if "," in m.group(1) else str(floor))
+    new = ans[:m.start()] + tok + ans[m.end():]
+    res = dict(res, answer=new, salary_floor=floor,
+               note=(res.get("note") or "") + f" [raised to the posting's minimum {floor:,} (stored {base:,})]")
+    if options:
+        opt, how = choose_option(new, options, None, "bracket")
+        res.update(option=opt, option_match=how)
+        if opt is None:
+            res.update(status=ASK, confidence=0.3)
+    return res
+
+
 # ---------------------------------------------------------------- dates
 def start_date(days=14, fmt="%m/%d/%Y", today_=None):
     """Earliest start date = today + notice period, in the form's format."""
@@ -976,7 +1025,7 @@ def _flag_rules(prof):
     return rules
 
 
-def _page_flags(prof, text):
+def _page_flags(prof, text, salary=None):
     out = []
     text = text or ""
     # EEO definition lists printed on the page ("American Indian or Alaska Native ... - A person having origins in ...",
@@ -998,7 +1047,7 @@ def _page_flags(prof, text):
                 out.append(f"End date {m.group('b')} is in the current/future month - the current job should have no end date ('{line.strip()[:80]}')")
     # salary shown on the page must match the stored answer
     jp = prof.get("job_preferences", {}) or {}
-    want = _num(str(jp.get("desired_salary_answer") or prof.get("desired_salary_answer") or ""))
+    want = _num(str(salary or jp.get("desired_salary_answer") or prof.get("desired_salary_answer") or ""))
     if want:
         for line in text.splitlines():
             if re.search(r"salary|compensation|pay expectation", line, re.I) and len(line) < 220 and not re.search(r"veteran|disabilit|equal employment", line, re.I):
@@ -1171,7 +1220,7 @@ def final_review(ws, review):
             problems.append(f"Cover-letter slot holds '{val}', not a CoverLetter file")
         elif cslug and cslug not in flat(val):
             problems.append(f"Cover letter '{val}' does not contain the company name '{company}'")
-    problems += _page_flags(prof, review.get("page_text") or "")
+    problems += _page_flags(prof, review.get("page_text") or "", review.get("desired_salary"))
     seen = set()
     problems = [p for p in problems if not (p in seen or seen.add(p))]
     bad = {m["label"] for m in v["mismatches"]} | set(v["missing_required"]) | {f["label"] for f in v["file_problems"]}

@@ -3,6 +3,7 @@
 // A rerun on the same tab continues: filled text fields, chosen radios and uploaded files are left alone.
 async (page) => {
   const RESUME = '__RESUME__', COVER = '__COVER__', NAME = '__NAME__', EMAIL = '__EMAIL__';
+  const START_MDY = '__START_MDY__', START_ISO = '__START_ISO__';  // today + 14 days
   const norm = s => (s || '').replace(/\s+/g, ' ').trim();
   const sleep = ms => page.waitForTimeout(ms);
   const ask = async (q, options) => { try { return await (await page.request.post('http://127.0.0.1:47615/lookup', { data: { q, options } })).json(); } catch (e) { return { status: 'ERROR' }; } };
@@ -44,6 +45,16 @@ async (page) => {
       if ((await yn.count()) >= 2) {
         const prev = await page.evaluate(l => (window.__jh.yn || {})[l], lab);
         if (prev) continue;
+        // these buttons TOGGLE: clicking a selected one clears it (contact toggles blanked on a re-run, Dec 2026).
+        // A button that is already selected (aria-pressed / active class) is left alone.
+        const active = await yn.evaluateAll(bs => bs.map(b => b.getAttribute('aria-pressed') === 'true' || b.getAttribute('aria-checked') === 'true'
+          || b.getAttribute('data-state') === 'on' || /(^|[\s_-])(active|selected|checked)([\s_-]|$)/i.test(b.className || '')));
+        if (active.some(Boolean)) {
+          const cur = norm(await yn.nth(active.indexOf(true)).innerText().catch(() => ''));
+          await page.evaluate(([l, v]) => { window.__jh.yn[l] = v; }, [lab, cur || 'set']);
+          out.filled.push(lab.slice(0, 80) + ' => ' + (cur || 'already set') + ' (kept)');
+          continue;
+        }
         const a = await ask(lab, ['Yes', 'No']);
         const pick = a.status === 'ok' && /^(yes|no)$/i.test(String(a.option || a.answer || '')) ? (/^yes$/i.test(String(a.option || a.answer)) ? 'Yes' : 'No') : null;
         if (pick) { await yn.filter({ hasText: new RegExp('^' + pick + '$') }).first().click(); await sleep(300); await page.evaluate(([l, v]) => { window.__jh.yn[l] = v; }, [lab, pick]); out.filled.push(lab.slice(0, 80) + ' => ' + pick); }
@@ -102,6 +113,22 @@ async (page) => {
       if (nameAttr === '_systemfield_name') { await inp.fill(NAME); out.filled.push('name'); continue; }
       if (nameAttr === '_systemfield_email') { await inp.fill(EMAIL); out.filled.push('email'); continue; }
       const ph = (await inp.getAttribute('placeholder')) || '';
+      // date picker ("When can you start?", "Earliest start date"): today + 14 days in the picker's format (was left empty)
+      const itype = ((await inp.getAttribute('type')) || '').toLowerCase();
+      const isDate = itype === 'date' || /mm\s*\/\s*dd|dd\s*\/\s*mm|yyyy|select a date|pick a date/i.test(ph)
+        || (await e.locator('[class*="datepicker" i], [class*="DatePicker"], [class*="_date"]').count()) > 0;
+      if (isDate) {
+        if (/start|available|availability|begin|join|when can you/i.test(lab) && !/end|expir|graduat|birth/i.test(lab)) {
+          if (itype === 'date') await inp.fill(START_ISO);
+          else { await inp.click(); await inp.fill(''); await inp.pressSequentially(START_MDY, { delay: 40 }); await inp.press('Enter').catch(() => {}); await page.keyboard.press('Escape').catch(() => {}); }
+          await sleep(400);
+          const got = norm(await inp.inputValue().catch(() => ''));
+          if (got) out.filled.push(lab.slice(0, 80) + ' => ' + got);
+          else if (required) out.needs_user.push({ q: lab, status: 'DATE', note: 'date picker did not take ' + START_MDY });
+        } else if (required) out.needs_user.push({ q: lab, status: 'DATE', note: 'date field: no rule for this date' });
+        else out.skipped.push(lab.slice(0, 80) + ' (optional date left empty)');
+        continue;
+      }
       if (/location|where are you (based|located)/i.test(lab) && /start typing/i.test(ph)) {  // 'Location', 'Your Location' (ClickHouse)  // autocomplete: type the city, take the Colorado match
         await inp.click(); await inp.pressSequentially('Englewood, Colo', { delay: 60 }); await sleep(2500);
         const o = page.locator('[role=option]:visible').filter({ hasText: /Englewood.*(Colorado|CO)\b/i }).first();

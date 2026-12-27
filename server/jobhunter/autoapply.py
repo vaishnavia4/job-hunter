@@ -26,7 +26,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import answers
+from . import answers, throttle
 from .workspace import Workspace, load_json, today
 
 # A second batch can run beside the first: JH_SLOT=2 gets its own Chrome (profile + debugging port) and its own
@@ -166,7 +166,9 @@ def _answer_post(ws):
                 raise ValueError("unknown application folder")
             (folder / "review.json").write_text(json.dumps(req["review"], indent=1, ensure_ascii=False), encoding="utf8")
             return {"saved": str(folder / "review.json"), "fields": len(req["review"].get("fields", []))}
-        return answers.lookup(ws, req.get("q", ""), req.get("options") or None)
+        res = answers.lookup(ws, req.get("q", ""), req.get("options") or None)
+        # never ask for less than the posting's own minimum (Broadridge: 140000 / $125-150k on a higher range)
+        return answers.apply_salary_floor(res, _CTX.get("salary_floor"), req.get("options") or None, req.get("q", ""))
     return post
 
 
@@ -258,7 +260,7 @@ class Run:
         if close:
             cmd += ["--close"]
         env = dict(os.environ)
-        for k in ("JH_GOTO", "JH_KEEP", "JH_TAB"):
+        for k in ("JH_GOTO", "JH_KEEP", "JH_TAB", "JH_URL"):
             env.pop(k, None)
         if goto:
             env["JH_GOTO"] = goto
@@ -266,6 +268,8 @@ class Run:
             env["JH_KEEP"] = "1"  # same form already open in this job's tab: continue on it, do not reload
         if getattr(self, "row", None):
             env["JH_TAB"] = "jh:" + self.row["job_id"]  # one browser tab per job
+            # a tab that lost its name is found by THIS job's URL, not by host (several tenants/jobs open at once)
+            env["JH_URL"] = self.row.get("apply_url") or self.row.get("url") or ""
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env)
             line = (p.stdout or "").strip().splitlines()[-1] if (p.stdout or "").strip() else ""
@@ -318,26 +322,135 @@ def _review_script(ws, tpl, run):
     return s
 
 
-def _skills(folder):
+def skill_key(s):
+    """Normal form for comparing skill names (same rule as nk() in the Workday page script)."""
+    return re.sub(r"[^a-z0-9+#.]+", " ", str(s or "").lower().replace("&", " and ")).strip()
+
+
+def master_skills(ws):
+    """Every skill name the master resume states, as skill_key()s: 'Amazon Web Services (AWS)' gives both names,
+    'Argo CD / GitOps' gives 'argo cd', 'gitops' and the whole string."""
+    out = set()
+
+    def walk(v):
+        if isinstance(v, dict):
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x)
+        elif isinstance(v, str) and v.strip():
+            whole = v.strip()
+            base = re.sub(r"\s*\([^)]*\)", "", whole).strip()
+            inner = re.findall(r"\(([^)]*)\)", whole)
+            for name in [whole, base] + [p for i in inner for p in re.split(r",|/", i)] + re.split(r"\s+/\s+", base):
+                k = skill_key(name)
+                if k and k not in ("primary", "secondary"):
+                    out.add(k)
+    walk((ws.master() or {}).get("skills") or {})
+    return out
+
+
+def _skills(folder, allowed=None):
     t = load_json(folder / "tailored.json", {}) or {}
     sk = []
     for v in (t.get("skills") or {}).values():
         for s in v:
             s = s.split(" (")[0].strip()
-            if len(s) <= 30 and s not in sk:
+            if len(s) <= 30 and s not in sk and (allowed is None or skill_key(s) in allowed):
                 sk.append(s)
     return sk[:12]
 
 
 WD_COMBO = r"""async (page) => {
-  const MYINFO = %s;
-  const EXP = %s;
-  const AUTO = %s;
+  const MYINFO = __MYINFO__;
+  const EXP = __EXP__;
+  const AUTO = __AUTO__;
+  const ALLOWED = __ALLOWED__;   // skill names from the master resume (skill_key form)
+  const REQ = __REQ__;           // skills requested for this job
+  const RESUME = __RESUME__, RNAME = __RNAME__;
+  const START = __START__;       // today + 14 days in the formats Workday's date boxes take
   const out = [];
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  const nk = s => (s || '').toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9+#.]+/g, ' ').trim();
   const step = async () => (await page.locator('[data-automation-id="progressBarActiveStep"]').innerText().catch(() => '')).replace(/\s+/g, ' ');
+  // --- skills: Workday's closest-match list added "Go Gauges", "GCP Dataflow", "Ansible Tower", "AWS VPN". Keep only
+  // pills whose name is a master-resume skill; remove a pill if this run added it or it is a fuzzy match of a requested skill.
+  const skillPills = () => page.getByRole('textbox', { name: /Type to Add Skills/i }).locator('xpath=ancestor::*[@data-automation-id="multiSelectContainer"][1]').locator('[data-automation-id="selectedItem"]');
+  const pillKeys = async () => { try { return (await skillPills().allInnerTexts()).map(nk); } catch (e) { return []; } };
+  const skillGuard = async (before) => {
+    const gone = [];
+    if (!(await page.getByRole('textbox', { name: /Type to Add Skills/i }).count())) return gone;
+    const pills = skillPills();
+    for (let i = (await pills.count()) - 1; i >= 0; i--) {
+      const t = norm(await pills.nth(i).innerText().catch(() => '')), k = nk(t);
+      if (!k || ALLOWED.includes(k)) continue;
+      const fuzzy = REQ.some(s => nk(s) && k !== nk(s) && k.startsWith(nk(s) + ' '));
+      if (!fuzzy && before.includes(k)) continue;   // a pill the candidate had before this run: not ours to remove
+      const del = pills.nth(i).locator('[data-automation-id="DELETE_charm"]');
+      if (await del.count()) { await del.first().click().catch(() => {}); await page.waitForTimeout(500); gone.push(t); }
+    }
+    return gone;
+  };
+  // --- resume: verify the upload landed ("Successfully Uploaded"), retry once (LSEG left it empty)
+  const resumeState = async () => {
+    const items = page.locator('main [data-automation-id="file-upload-item"]');
+    const n = await items.count(); const txt = norm((await items.allInnerTexts().catch(() => [])).join(' | '));
+    if (!n || !txt.includes(RNAME)) return 'missing';
+    if (/fail|error|uploading|in progress/i.test(txt) && !/successfully uploaded/i.test(txt)) return 'failed';
+    return n === 1 ? 'ok' : 'multiple (' + n + ')';
+  };
+  const resumeCheck = async () => {
+    let s = await resumeState();
+    if (s === 'ok' || s.startsWith('multiple')) return s;
+    const rg = page.getByRole('group', { name: /Resume|CV/ }).first();
+    const fi = (await rg.count()) ? rg.locator('input[type=file]').first() : page.locator('main input[type=file]').first();
+    if (!(await fi.count())) return s + ' (no file input)';
+    await fi.setInputFiles(RESUME).catch(() => {});
+    for (let w = 0; w < 10; w++) { await page.waitForTimeout(1500); s = await resumeState(); if (s === 'ok') return 'ok after retry'; }
+    return s + ' after retry';
+  };
+  // --- start / availability dates: Workday date boxes left empty -> today + 14 days (typed MMDDYYYY into the month box)
+  const fillStartDates = async () => {
+    const done = [];
+    for (const f of await page.locator('main [data-automation-id^="formField-"]').all()) {
+      if (!(await f.isVisible().catch(() => false))) continue;
+      const mo = f.locator('input[data-automation-id="dateSectionMonth-input"]').first();
+      if (!(await mo.count())) continue;
+      const lab = norm(await f.locator('label, legend').first().innerText().catch(() => ''));
+      if (!/start|available|availability|begin|join|commence/i.test(lab) || /end date|expir|graduat|birth|signature|today/i.test(lab)) continue;
+      const dy = f.locator('input[data-automation-id="dateSectionDay-input"]').first(), yr = f.locator('input[data-automation-id="dateSectionYear-input"]').first();
+      const hasDay = (await dy.count()) > 0;
+      const vals = [await mo.inputValue().catch(() => ''), hasDay ? await dy.inputValue().catch(() => '') : 'x', await yr.inputValue().catch(() => '')];
+      if (vals.every(v => norm(v))) continue;   // complete date already there
+      if (await yr.count()) { await yr.focus(); for (let k = 0; k < 5; k++) await page.keyboard.press('Backspace'); }
+      if (hasDay) { await dy.focus(); for (let k = 0; k < 3; k++) await page.keyboard.press('Backspace'); }
+      await mo.focus(); for (let k = 0; k < 3; k++) await page.keyboard.press('Backspace');
+      await page.keyboard.type(hasDay ? START.mmddyyyy : START.mmyyyy, { delay: 40 });
+      await page.keyboard.press('Tab'); await page.waitForTimeout(200);
+      done.push(lab.replace(/\*$/, '').slice(0, 60) + ' = ' + (hasDay ? START.mdy : START.my));
+    }
+    return done;
+  };
+  // wd_auto clicks Next itself, step after step: fill the date boxes of each step right before its Next click
+  const datesLog = [];
+  const autoPage = new Proxy(page, { get(t, p) {
+    if (p === 'locator') return (sel, ...a) => {
+      const loc = t.locator(sel, ...a);
+      if (!String(sel).includes('pageFooterNextButton')) return loc;
+      return new Proxy(loc, { get(l, q) {
+        if (q === 'click') return async (...x) => { const d = await fillStartDates().catch(() => []); datesLog.push(...d); return l.click(...x); };
+        const v = Reflect.get(l, q); return typeof v === 'function' ? v.bind(l) : v; } });
+    };
+    const v = Reflect.get(t, p); return typeof v === 'function' ? v.bind(t) : v; } });
   const next = async () => { await page.keyboard.press('Escape').catch(() => {}); await page.evaluate(() => document.querySelector('[data-automation-id="pageFooterNextButton"]').click()); await page.waitForTimeout(6500); const e = await page.locator('[data-automation-id="errorMessage"]:visible').allInnerTexts(); if (e.length) out.push('ERRORS after next: ' + e.join(' | ')); return !e.length; };
   if (/My Information/.test(await step())) { const r = await MYINFO(page); out.push('MYINFO: ' + r.join('; ')); if (r.some(x => /^(NOT SET|SOURCE NOT SET|EMPTY REQUIRED: (?!none))/.test(x))) return out.join('\n'); if (!(await next())) return out.join('\n'); }
-  if (/My Experience/.test(await step())) { const r = await EXP(page); out.push('EXP: ' + r.join('; ')); if (r.some(x => /NOT (SET|FOUND)|FAILED/.test(x))) return out.join('\n');
+  if (/My Experience/.test(await step())) { const before = await pillKeys(); let r = await EXP(page);
+    const rc = await resumeCheck(); out.push('RESUME CHECK: ' + rc);
+    if (/^ok/.test(rc)) r = r.filter(x => !/^(ATTACHMENTS NOT SET|RESUME UPLOAD FAILED)/.test(x));
+    else if (!r.some(x => /^(ATTACHMENTS NOT SET|RESUME UPLOAD FAILED)/.test(x))) r.push('RESUME UPLOAD FAILED: ' + rc);
+    const gone = await skillGuard(before); if (gone.length) out.push('SKILLS REMOVED (not in the master resume): ' + gone.join(', '));
+    out.push('EXP: ' + r.join('; ')); if (r.some(x => /NOT (SET|FOUND)|FAILED/.test(x))) return out.join('\n');
     if (!(await next()) || /My Experience/.test(await step())) {
       // a saved draft already holds the website links: Workday then rejects the same links typed again
       // ("You can't add duplicate website URLs", TD and Nasdaq). Remove the typed rows and continue; the saved ones stay.
@@ -360,7 +473,14 @@ WD_COMBO = r"""async (page) => {
     if (k >= 0) { await labs[k].click(); await page.waitForTimeout(400); out.push('CHECKGROUP: ' + legend.slice(0, 60) + ' => ' + ot[k]); }
     else out.push('CHECKGROUP NEEDS ANSWER: ' + legend.slice(0, 120) + ' [' + ot.join(' | ') + ']');
   }
-  out.push('AUTO: ' + await AUTO(page));
+  { const d = await fillStartDates().catch(() => []); datesLog.push(...d); }
+  let auto = await AUTO(autoPage);
+  if (/\nERRORS: /.test('\n' + auto)) {   // a required date the pre-Next fill could not see: fill it and continue once
+    const d = await fillStartDates().catch(() => []);
+    if (d.length) { datesLog.push(...d); auto += '\n' + await AUTO(autoPage); }
+  }
+  if (datesLog.length) out.push('START DATE: ' + datesLog.join('; '));
+  out.push('AUTO: ' + auto);
   return out.join('\n');
 }"""
 
@@ -377,10 +497,30 @@ def _wd_combo(ws, run):
     sd = _scripts(ws)
     exp_tpl = ws.root / "scripts" / "workday_experience.js"
     pdf = str(run.resume).replace("\\", "/")
-    exp = exp_tpl.read_text(encoding="utf8").replace("__RESUME__", pdf).replace("__SKILLS__", json.dumps(_skills(run.folder)))
+    allowed = master_skills(ws)
+    req = _skills(run.folder, allowed if allowed else None)
+    exp = exp_tpl.read_text(encoding="utf8").replace("__RESUME__", pdf).replace("__SKILLS__", json.dumps(req))
     tmp = run.work / "_exp.js"
     tmp.write_text(exp, encoding="utf8")
-    return WD_COMBO % (_fn(sd / "wd_myinfo.js"), _fn(tmp), _fn(sd / "wd_auto.js"))
+    return wd_combo_text(_fn(sd / "wd_myinfo.js"), _fn(tmp), _fn(sd / "wd_auto.js"), sorted(allowed), req, pdf)
+
+
+def start_formats(days=14):
+    """Today + `days` in the shapes the page scripts type: Workday MMDDYYYY / MMYYYY, display M/D/Y, ISO."""
+    return {"mmddyyyy": answers.start_date(days, "%m%d%Y"), "mmyyyy": answers.start_date(days, "%m%Y"),
+            "mdy": answers.start_date(days, "%m/%d/%Y"), "my": answers.start_date(days, "%m/%Y"),
+            "iso": answers.start_date(days, "%Y-%m-%d")}
+
+
+def wd_combo_text(myinfo, exp, auto, allowed, req, resume_path):
+    """WD_COMBO with its page functions and data filled in (plain replace: the scripts may contain '%')."""
+    vals = {"__MYINFO__": myinfo, "__EXP__": exp, "__AUTO__": auto, "__ALLOWED__": json.dumps(list(allowed)),
+            "__REQ__": json.dumps(list(req)), "__RESUME__": json.dumps(resume_path),
+            "__RNAME__": json.dumps(resume_path.replace("\\", "/").split("/")[-1]), "__START__": json.dumps(start_formats())}
+    s = WD_COMBO
+    for k in ("__ALLOWED__", "__REQ__", "__RESUME__", "__RNAME__", "__START__", "__MYINFO__", "__EXP__", "__AUTO__"):
+        s = s.replace(k, vals[k], 1)
+    return s
 
 
 def _needs(text):
@@ -454,6 +594,14 @@ def _final_check(ws, run):
         return None, ["review.json was not written"]
     if _repair_review(review):
         (run.folder / "review.json").write_text(json.dumps(review, indent=1, ensure_ascii=False), encoding="utf8")
+    floor = _CTX.get("salary_floor")
+    if floor:  # the desired salary was raised to the posting's minimum: that is the expected value now
+        base = answers._num(str(((ws.profile() or {}).get("job_preferences") or {}).get("desired_salary_answer") or ""))
+        if not base or floor > base[0]:
+            review["desired_salary"] = str(floor)
+            for f in review.get("fields") or []:
+                if (answers.match_question(f.get("label") or "") or {}).get("id") == "desired_salary" and answers.equivalent(str(f.get("value") or ""), str(floor)):
+                    review.setdefault("verified_overrides", {})[f["label"]] = {"value": f["value"], "source": f"posting minimum salary {floor:,}"}
     for f in review.get("fields") or []:  # tracker-backed facts are verified here, not in the answer bank
         ca = _company_answer(ws, f.get("label"))
         if ca and str(f.get("value") or "").strip() == ca.strip():
@@ -546,6 +694,11 @@ def workday(ws, run, submit):
     cred = _cred_for(ws, run.host)
     if not cred.get("email"):
         return run.done("error", detail="no job-site credentials in profile/credentials.json")
+    # Workday answers 429 when jobs come too fast: >= workday_min_gap_seconds (default 60) between two Workday jobs
+    gap = float((ws.cfg("search", {}) or {}).get("workday_min_gap_seconds") or throttle.DEFAULT_GAP)
+    waited = throttle.wait_turn(ws, "workday", gap, job=run.row["job_id"])
+    if waited:
+        run.note(f"waited {round(waited)}s (Workday spacing)")
     _CRED.update(e=cred["email"], p=cred["password"])  # one server for the whole process; each job swaps in its own login
     _serve(CRED_PORT, _json_handler(get=lambda p: dict(_CRED)))
 
@@ -563,6 +716,16 @@ def workday(ws, run, submit):
     if not resume:
         run.page(goto=url, name="open posting")
         s0 = run.page(RUNNER / "wd_state.js") or {}
+    for k in range(2):  # 429 "Too Many Requests": back off (30 s, 60 s) and reload; then give up for now
+        if not s0.get("rate_limited"):
+            break
+        t = throttle.backoff_seconds(k + 1)
+        run.note(f"Workday 429: waiting {round(t)}s")
+        time.sleep(t)
+        run.page(goto=url, name="open posting (after 429)")
+        s0 = run.page(RUNNER / "wd_state.js") or {}
+    if s0.get("rate_limited"):
+        return run.done("rate_limited", detail="Workday answers 429 Too Many Requests; try this job later")
     if s0.get("not_found"):
         ws.set_fields(run.row["job_id"], status="closed", notes=((run.row.get("notes") or "") + " | posting closed (checked " + today() + ")").strip(" |"))
         return run.done("closed", detail="the posting no longer exists on the company site")
@@ -681,6 +844,7 @@ def precheck(ws, row):
     url = re.sub(r"/apply(/.*)?$", "", url.rstrip("/"))
     if not ensure_browser(ws):
         return {"open": True, "closed": False, "jd": ""}
+    throttle.wait_turn(ws, "workday", float((ws.cfg("search", {}) or {}).get("workday_min_gap_seconds") or throttle.DEFAULT_GAP), job=row.get("job_id", ""))
     env = dict(os.environ, JH_GOTO=url)
     try:
         p = subprocess.run(["node", str(RUNNER / "run.mjs"), "--cdp", f"http://127.0.0.1:{CDP_PORT}", "--script", str(RUNNER / "wd_posting.js")],
@@ -772,7 +936,8 @@ def ashby(ws, run, submit):
     name, email = _contact(ws)
     if not name or not email:
         return run.done("error", detail="name/email not found in profile.json (contact)")
-    fill = (RUNNER / "ash_fill.js").read_text(encoding="utf8").replace("__RESUME__", str(run.resume).replace(chr(92), "/"))         .replace("__COVER__", str(run.cover).replace(chr(92), "/") if run.cover else "").replace("__NAME__", _js(name)).replace("__EMAIL__", _js(email))
+    fill = (RUNNER / "ash_fill.js").read_text(encoding="utf8").replace("__RESUME__", str(run.resume).replace(chr(92), "/"))         .replace("__COVER__", str(run.cover).replace(chr(92), "/") if run.cover else "").replace("__NAME__", _js(name)).replace("__EMAIL__", _js(email)) \
+        .replace("__START_MDY__", start_formats()["mdy"]).replace("__START_ISO__", start_formats()["iso"])
     r = run.page(text=fill, goto=url, name="fill", timeout=600, keep=True) or {}
     if not isinstance(r, dict):
         return run.done("needs_claude", detail="unexpected fill output: " + str(r)[:300])
@@ -831,7 +996,9 @@ def apply(ws, target, submit=None):
     if not row.get("folder") or not (folder / "tailored.json").exists():
         return {"status": "error", **base, "detail": "no tailored application folder - tailor first"}
     run = Run(ws, row, folder)
-    _CTX.update(company=row["company"], job_id=row["job_id"])
+    _CTX.clear()  # one process can apply to several jobs (apply-queue): nothing carries over
+    _CTX.update(company=row["company"], job_id=row["job_id"],
+                salary_floor=answers.posted_salary_min(load_json(folder / "job.json", {}) or {}) or answers.posted_salary_min(row))
     run.resume = next(iter(sorted(folder.glob("Resume_*.pdf"))), None)
     run.cover = next(iter(sorted(folder.glob("CoverLetter_*.pdf"))), None)
     if not run.resume:
