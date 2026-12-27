@@ -212,8 +212,12 @@ def ensure_browser(ws):
     flags = 0
     if os.name == "nt":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    # The anti-throttle flags keep a covered/background window responsive: without them Chrome stops rendering
+    # an occluded window and CDP input events / Playwright attach hang (seen 2026-12-26 on Chrome 159).
     subprocess.Popen([exe, f"--remote-debugging-port={CDP_PORT}", f"--user-data-dir={prof}", "--no-first-run",
-                      "--no-default-browser-check", "--window-size=1366,900", "about:blank"],
+                      "--no-default-browser-check", "--window-size=1366,900",
+                      "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+                      "--disable-background-timer-throttling", "about:blank"],
                      creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     for _ in range(40):
         if _cdp_up():
