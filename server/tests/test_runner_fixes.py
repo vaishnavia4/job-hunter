@@ -659,3 +659,71 @@ def test_apply_queue_no_runner(ws):
     assert all(i["reason"] for i in out["skipped_no_runner"])
     assert [i["job_id"] for i in out["needs_claude"]] == ["am:1", "ab:e:1"]
     assert not out["failed"] and out["counts"]["skipped_no_runner"] == 2
+
+
+# ---------------------------------------------------------------- runner-fixes-3 (2026-12-27)
+def test_pronouns_never_address(ws):
+    p = ws.profile(); p.setdefault("personal", {}).update(street="12 Main St", city="Lakewood", state="Colorado", zip="80226")
+    save_json(ws.root / "profile" / "profile.json", p)
+    q = "Please indicate your pronouns and let us know how we should address you."
+    assert L(ws, q)["question_id"] != "address_full"
+    assert L(ws, "How would you address a conflict with a teammate?")["question_id"] != "address_full"
+    assert L(ws, "Address")["question_id"] in ("address_full", "address")
+    answers.record(ws, "What are your pronouns?", "She/Her", source="user_correction")
+    assert L(ws, q)["answer"] == "She/Her"
+    assert not answers.verify_form(ws, [{"label": q, "value": "She/Her"}])["mismatches"]
+
+
+def test_same_company():
+    sc = answers.same_company
+    assert sc("Comcast", "Comcast (CC) of Willow Grove") and sc("Acme Inc.", "ACME Corporation")
+    assert not sc("American Express", "American Airlines") and not sc("Acme", "Beta") and not sc("", "Acme")
+
+
+def test_prior_application_variant_names(ws):
+    from jobhunter import autoapply as X
+    ws.save_tracker([
+        {"job_id": "wd:acme:1", "company": "Acme (AC) of Springfield", "title": "SRE 2", "status": "applied", "date_applied": "2026-11-09", "url": "https://acme.wd5.myworkdayjobs.com/x/job/1"},
+        {"job_id": "wd:acme:2", "company": "Acme (AC) of Springfield", "title": "Platform Engineer III", "status": "applied", "date_applied": "2026-12-14", "url": "https://acme.wd5.myworkdayjobs.com/x/job/2"},
+        {"job_id": "wd:other:3", "company": "Zeta Holdings", "title": "Ops", "status": "applied", "date_applied": "2026-12-01", "url": "https://acme.wd5.myworkdayjobs.com/x/job/3"},
+        {"job_id": "man:acme:4", "company": "Acme", "title": "SRE Infra", "status": "tailored", "url": "https://other.example/job/4"},
+    ])
+    X._CTX.clear(); X._CTX.update(company="Acme", job_id="man:acme:4")
+    assert X._prior_application(ws, "Have you ever applied for employment with this company?") == (True, 2)
+    d = X._prior_detail(ws, "When and where?")
+    assert d.startswith("December 2026, online application for Platform Engineer III; November 2026")
+    # same Workday tenant counts even under another company name
+    X._CTX.update(company="Zeta Holdings", job_id="wd:other:3")
+    assert X._prior_application(ws, "Have you ever applied for employment with this company?")[0] is True
+    X._CTX.clear()
+
+
+def test_company_scoped_answers(ws):
+    try:
+        answers.CONTEXT["company"] = "Plaid"
+        answers.record(ws, "Preferred Location", "Seattle Office", source="profile_fact", company="Plaid")
+        assert L(ws, "Preferred Location", ["Seattle Office", "Remote"])["option"] == "Seattle Office"
+        answers.CONTEXT["company"] = "Acme"
+        assert L(ws, "Preferred Location", ["Seattle Office", "Remote"])["option"] != "Seattle Office"
+        # unscoped office answer: only for the employer its note names
+        answers.record(ws, "Which office would you like to work from?", "Austin Office", source="profile_fact", note="Beta 2026-12-01")
+        assert L(ws, "Which office would you like to work from?", ["Austin Office", "Remote"])["option"] != "Austin Office"
+        answers.CONTEXT["company"] = "Beta Inc"
+        assert L(ws, "Which office would you like to work from?", ["Austin Office", "Remote"])["option"] == "Austin Office"
+        # final_review uses the review's company
+        r = answers.final_review(ws, {"company": "Acme", "fields": [{"label": "Preferred Location", "value": "Seattle Office"}]})
+        assert answers.CONTEXT["company"] == "Beta Inc"   # restored afterwards
+    finally:
+        answers.CONTEXT["company"] = ""
+
+
+def test_experience_location_readback(ws):
+    m = ws.master(); m["experience"] = [{"company": "Acme Corp", "title": "Engineer", "location": "Remote", "dates": "Jun 2023 - Feb 2024"},
+                                        {"company": "Beta Ltd", "title": "Dev", "location": "Pune, India", "dates": "Jan 2020 - May 2023"}]
+    save_json(ws.root / "profile" / "master_resume.json", m)
+    page = "Work Experience 1\nJob Title\nEngineer\nCompany\nAcme Corp\nLocation\nClanton, Alabama\nFrom\n06/2023\n" \
+           "Work Experience 2\nJob Title\nDev\nCompany\nBeta Ltd\nLocation\nPune\n"
+    probs = answers.experience_location_problems(ws, page)
+    assert len(probs) == 1 and "Clanton" in probs[0]
+    assert any("Clanton" in p for p in answers.final_review(ws, {"company": "X", "fields": [], "page_text": page})["problems"])
+    assert not answers.experience_location_problems(ws, page.replace("Clanton, Alabama", "Remote"))
