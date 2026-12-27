@@ -20,7 +20,8 @@ def test_all_skills_reach_summary():
     assert "Encompass (ICE Mortgage) integrations" in s     # last skill, far past the old 1500-char cut
     assert "confirmed by" not in s                          # bookkeeping notes dropped
     assert s.count("AWS") == 1                              # deduplicated
-    assert '{"' not in s and "primary" not in s.split("Skills:")[1].split("\n")[0]   # names only, no JSON keys
+    line = s.split("Skills:")[1].split("\n")[0]
+    assert '{"' not in line and "Filler" not in line and "secondary" not in line   # names only, no JSON / category keys
     assert "Headline: Cloud Engineer" in s and "Summary: Builds platforms." in s     # *_default keys
     assert "Certifications: AZ-104, CKA" in s
 
