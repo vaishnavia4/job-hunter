@@ -856,11 +856,28 @@ def precheck(ws, row):
 
 
 # ---------------------------------------------------------------- Greenhouse
+GH_ANCHOR = "      const role = await el.getAttribute('role');"
+GH_OPTIONAL_DATES = r"""      // optional date parts (education "Start date year" ...): leave blank, never guess years (2016 was typed, Dec 2026);
+      // fill them only when the form requires them
+      if (/^(start|end) date (month|year)$|^(start|end) (month|year)$|^graduation (month|year|date)$|^(year|month) (started|ended|graduated)$/i.test(lab)) {
+        const req = (await el.evaluate(e => e.required || e.getAttribute('aria-required') === 'true').catch(() => false)) || /\*\s*$/.test(await l.innerText());
+        if (!req) { (out.skipped = out.skipped || []).push(lab + ' (optional date left blank)'); continue; }
+      }
+"""
+
+
+def gh_fill_text(src):
+    """The workspace's gh_fill.js with the plugin's guards inserted (no-op when the anchor line is not found)."""
+    if GH_ANCHOR in src and "optional date left blank" not in src:
+        src = src.replace(GH_ANCHOR, GH_OPTIONAL_DATES + GH_ANCHOR, 1)
+    return src
+
+
 def greenhouse(ws, run, submit):
     sd = _scripts(ws)
     url = run.row.get("apply_url") or run.row.get("url")
     run.host = url.split("/")[2]
-    fill = (sd / "gh_fill.js").read_text(encoding="utf8").replace("__RESUME__", str(run.resume).replace("\\", "/")) \
+    fill = gh_fill_text((sd / "gh_fill.js").read_text(encoding="utf8")).replace("__RESUME__", str(run.resume).replace("\\", "/")) \
         .replace("__COVER__", str(run.cover).replace("\\", "/") if run.cover else "")
     direct = run.work / "_gh_direct_url.txt"
     if direct.exists():  # a rerun: go straight to the form already open in this job's tab (no reload, no refill)

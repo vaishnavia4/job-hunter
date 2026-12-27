@@ -366,3 +366,19 @@ def test_apply_queue(ws):
     assert out["failed"][0]["status"] == "rate_limited"
     assert {s["job_id"] for s in out["skipped"]} >= {"gh:beta:2", "wd:delta:1"}
     assert "gh:gamma:1" not in calls
+
+
+# 11. Greenhouse optional education years left blank
+def test_gh_fill_optional_dates_guard():
+    from jobhunter import autoapply
+    src = "async (page) => {\n  for (const l of labels) {\n    try {\n" + autoapply.GH_ANCHOR + "\n    } catch (e) {}\n  }\n}"
+    out = autoapply.gh_fill_text(src)
+    assert "optional date left blank" in out and out.index("optional date left blank") < out.index(autoapply.GH_ANCHOR)
+    assert autoapply.gh_fill_text(out) == out                  # idempotent
+    assert autoapply.gh_fill_text("no anchor here") == "no anchor here"
+    import re
+    rx = re.search(r"if \(/(.+?)/i\.test\(lab\)\)", autoapply.GH_OPTIONAL_DATES).group(1)
+    for lab in ("Start date year", "End date month", "Graduation year"):
+        assert re.search(rx, lab, re.I)
+    for lab in ("Start date", "When can you start?", "Current Company"):
+        assert not re.search(rx, lab, re.I)
