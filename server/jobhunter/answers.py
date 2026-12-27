@@ -382,6 +382,38 @@ def _degree_pick(answer, opts):
     return None, "degree-no-safe-match"
 
 
+RELOC_YES_RX = re.compile(r"relocat|\bmove\b|moving|open to (re)?locat")
+RELOC_NO_RX = re.compile(r"\b(not|unwilling|unable|cannot|can't|won't|no longer)\b[^,;.]{0,25}\b(relocat|move|moving|open)|remote only|\bno,? and\b|\bnot open\b")
+SOURCE_TIERS = (
+    re.compile(r"company('?s)? (web ?site|site|careers?|page)|careers? (page|site|web ?site|portal)|corporate (web ?)?site|our (web ?)?site"
+               r"|(employer|company) (web ?site|site)|career (page|site|web ?site)|direct(ly)? (on|from|through|via) (the )?(company|website)"),
+    re.compile(r"\bweb ?site\b|\binternet\b|\bonline\b|\bweb\b"),
+    re.compile(r"^other\b"),
+)
+SOURCE_BAD_RX = re.compile(r"job (board|site|search)|indeed|linkedin|glassdoor|social|campus|university|college|internal|employee|referr|recruiter|agency|event|fair|search engine|google")
+
+
+def semantic_pick(answer, opts):
+    """Meaning-based fallback when no wording matches (Givebutter 2026-12-27):
+    'No, but willing to relocate' -> the not-local-but-willing option ('No - open to relocating');
+    'Company careers website' -> 'Company website' / 'Careers page', then a generic website option, then 'Other'.
+    -> (option|None, reason)."""
+    na = norm(answer)
+    if RELOC_YES_RX.search(na) and not RELOC_NO_RX.search(na):
+        c = [o for o in opts if RELOC_YES_RX.search(norm(o)) and not RELOC_NO_RX.search(norm(o)) and not DECLINE_RX.search(norm(o))]
+        lead = re.match(r"(yes|no)\b", na)
+        if lead and len(c) > 1:
+            c = [o for o in c if norm(o).startswith(lead.group(1))] or c
+        if len(c) == 1:
+            return c[0], "willing to relocate"
+    if _canon(na) == "company careers website":
+        for i, rx in enumerate(SOURCE_TIERS):
+            c = [o for o in opts if rx.search(norm(o)) and (i == 2 or not SOURCE_BAD_RX.search(norm(o)))]
+            if c:
+                return sorted(c, key=len)[0], ("company site", "website", "other (no company-site option)")[i]
+    return None, None
+
+
 def choose_option(answer, options, hints=None, strategy=""):
     """Pick the option that matches `answer`. Returns (option|None, how)."""
     if not options:
@@ -478,8 +510,13 @@ def choose_option(answer, options, hints=None, strategy=""):
         inside = [o for o in opts if len(norm(o)) > 3 and norm(o) in na]
         if len(inside) == 1:
             return inside[0], "option-in-answer"
+    sem, why = semantic_pick(str(answer), opts)
+    if sem:
+        return sem, "semantic:" + why
     if pol < 0:  # 'No ...' answer: a single negatively-phrased option ("Not Hispanic or Latino", "I am not ...")
         negs = [o for o in opts if NEG_START_RX.match(norm(o)) and not DECLINE_RX.search(norm(o))]
+        if RELOC_YES_RX.search(na) and not RELOC_NO_RX.search(na):  # 'No, but willing to relocate' is not 'No - remote only'
+            negs = [o for o in negs if not RELOC_NO_RX.search(norm(o))]
         if len(negs) == 1:
             return negs[0], "negative-option"
     return None, "no-match"
@@ -859,6 +896,13 @@ def lookup(ws, question_text, options=None):
         if ans:
             res = {**res, "status": STATUS_OK, "answer": ans, "source": src, "confidence": 0.8,
                    "question_id": res.get("question_id") or "free_text_profile", "note": "free-text field filled from the profile"}
+    # sponsorship: a stored affirmative variant ("Yes, now") on a list with exactly one affirmative option
+    if options and str(res.get("question_id") or "").startswith("sponsor") and res.get("status") in (ASK, AMBIG) \
+            and res.get("answer") and re.match(r"(yes|no)\b", norm(str(res["answer"]))):
+        want_yes = _yes_variant(res["answer"])
+        c = [o for o in options if (_yes_variant(o) if want_yes else re.match(r"no\b", norm(str(o))))]
+        if len(c) == 1:
+            res = {**res, "status": STATUS_OK, "option": c[0], "option_match": "sponsorship-polarity", "confidence": 0.85}
     # a stored start date that is already past / too close
     if res.get("status") == STATUS_OK and res.get("question_id") == "start_date" and not options:
         fresh = _fresh_date(res.get("answer"))
@@ -1087,6 +1131,11 @@ def record(ws, question_text, answer, source="user_correction", note="", options
     return entry
 
 
+def _yes_variant(v):
+    n = norm(str(v))
+    return bool(re.match(r"yes\b", n)) and not re.search(r"\b(not|no|never|don't|do not|won't|will not)\b", n[3:])
+
+
 # ---------------------------------------------------------------- verify
 def verify_form(ws, fields):
     """fields: [{label, value, options?, required?, kind?('file'|...)}] read back from the page.
@@ -1146,6 +1195,11 @@ def verify_form(ws, fields):
             # ONLY for questions marked verify_by_hint (company-specific survey wording, e.g. company_familiarity):
             # the stored answer maps to the page's option through the question's own options_hint.
             # Never generic - a hint fallback would accept "East Asian" for race (test_answers caught it 2026-11-09).
+            out["ok"].append(label)
+        elif str(r.get("question_id") or "").startswith("sponsor") and _yes_variant(expected) and _yes_variant(value):
+            # sponsorship: any affirmative wording means the same ("Yes, now" = "Yes, I may require sponsorship for employment")
+            out["ok"].append(label)
+        elif str(choose_option(str(r["answer"]), [str(value)])[1]).startswith("semantic:") and not norm(str(value)).startswith("other"):
             out["ok"].append(label)
         elif work_auth_pick(ws.profile() or {}, label, [str(value)])[0] == str(value):
             # a work-authorization statement chosen by meaning ("... will require sponsorship"), read back without options
@@ -1308,8 +1362,9 @@ def final_review(ws, review):
     # an optional question left blank shows as "No Response" (HP: start date, notice period): not a wrong answer
     v["mismatches"] = [m for m in v["mismatches"] if norm(str(m.get("found") or "")) not in ("no response", "not answered")]
     for m in v["mismatches"]:
-        if (other_detail and norm(str(m.get("found", ""))) == "other"
+        if (norm(str(m.get("found", ""))) == "other"
                 and _canon(norm(str(m.get("expected", "")))) == "company careers website"):
+            # the runner picks "Other" only when the list has no company-site / website option (semantic_pick)
             continue
         # jobs discovered through LinkedIn job alerts (job_id "li:...") truthfully came from LinkedIn: "LinkedIn" /
         # "LinkedIn job post" is the honest how-heard answer there (Vaishnavi 2026-11-09: "linked in ... anything is fine")
