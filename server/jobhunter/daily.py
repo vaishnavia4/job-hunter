@@ -17,6 +17,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 
 from . import report
+from .responses import is_self_generated
 from .workspace import Workspace, load_json
 
 MIN_N = 4  # smallest group worth comparing
@@ -90,7 +91,7 @@ def attention_mail(ws, now, days=14):
     out = []
     for m in ((load_json(ws.data / "responses.json", {}) or {}).get("messages") or {}).values():
         if m.get("class") in ("interview", "offer", "action_needed") and (m.get("date") or "") >= since \
-                and not NOISE_RX.search(m.get("subject") or ""):
+                and not NOISE_RX.search(m.get("subject") or "") and not is_self_generated(m.get("from") or "", m.get("subject") or ""):
             out.append({"date": m["date"], "who": ", ".join(m.get("companies") or []) or (m.get("from") or "").split("@")[-1],
                         "subject": m.get("subject") or "", "class": m["class"]})
     return sorted(out, key=lambda x: x["date"], reverse=True)

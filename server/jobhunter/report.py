@@ -207,7 +207,9 @@ def weekly_report(ws: Workspace, days=7, out_dir="reports", now=None, write_xlsx
     L += ["## Top skip reasons", ""] + [f"- {lab}: {n}" for lab, n in skip_top] + [""]
     L += ["## Waiting on you", ""]
     L += [f"- **{r['status']}** {r['company']} - {r['title']} ({(r.get('notes') or '')[:120]})" for r in waiting] or ["- nothing"]
-    acts = [m for m in resp_all if m.get("class") == "action_needed" and (d := _date(m.get("date"))) and d >= cutoff]
+    from .responses import is_self_generated
+    acts = [m for m in resp_all if m.get("class") == "action_needed" and (d := _date(m.get("date"))) and d >= cutoff
+            and not is_self_generated(m.get("from") or "", m.get("subject") or "")]  # her own reset / code mails
     if acts:
         L += ["", "Emails asking for an action this period:"]
         L += [f"- {m['date']} {', '.join(m.get('companies') or []) or m.get('ats') or '?'}: {m['subject']}" for m in acts]

@@ -51,6 +51,23 @@ IGNORE_SENDERS = re.compile(r"jobalerts-noreply@linkedin\.com|jobs-listings@link
                             r"-jobnotification@|@jobalerts\.|builtin\.com|seek\.com|medium\.com|substack\.com", re.I)
 IGNORE_SUBJECTS = re.compile(r"new jobs? (posted|alerts?)|job alert|latest job opportunities|new job opportunities|"
                              r"job matches|talent community|your latest .* jobs|jobs? you may (like|be interested)", re.I)
+# Mails the applicant's own actions trigger (password reset, sign-in / verification codes, account activation): they
+# are not employer responses and must never show up as "action needed" (Dec 2026: reset/OTP mails were reported).
+SELF_SENDERS = re.compile(r"@otp\.|^otp@|^(no-?reply|notifications?)@(.*\.)?(okta|auth0)\.|^security-code@|^verify@", re.I)
+SELF_SUBJECTS = re.compile(
+    r"reset (your|the) password|password reset|password (change|changed|update)|forgot (your )?password|"
+    r"verify your (candidate )?(account|email)|verification code|security code|one[- ]time (pass)?(code|password)|"
+    r"\b(otp|passcode|login code|sign[- ]in code|access code)\b|activate your (candidate )?account|account activation|"
+    r"confirm your (email|e-mail)( address)?|candidate account (created|verification)|your (candidate )?account (has been|was) created",
+    re.I)
+
+
+def is_self_generated(sender, subject):
+    """True for mails the candidate's own sign-up / sign-in / reset triggered (sender dict or address, subject)."""
+    addr = sender.get("addr", "") if isinstance(sender, dict) else str(sender or "")
+    return bool(SELF_SENDERS.search(addr) or SELF_SUBJECTS.search(subject or ""))
+
+
 # Name words too generic to identify a company on their own.
 STOPWORDS = {"the", "inc", "llc", "corp", "corporation", "co", "company", "usa", "us", "ltd", "limited", "group",
              "enterprise", "enterprises", "holdings", "technologies", "technology", "services", "solutions",
@@ -336,7 +353,7 @@ def _text(msg):
 def is_candidate(sender, subject, rows_keys, own_addr=""):
     if own_addr and sender["addr"] == own_addr.lower():
         return False
-    if IGNORE_SENDERS.search(sender["addr"]) or IGNORE_SUBJECTS.search(subject or ""):
+    if IGNORE_SENDERS.search(sender["addr"]) or IGNORE_SUBJECTS.search(subject or "") or is_self_generated(sender, subject):
         return False
     if sender["ats"]:
         return True
@@ -401,6 +418,8 @@ def process(ws: Workspace, mails, dry_run=False, state=None):
         if m["message_id"] in seen:
             skipped_dupes += 1
             continue
+        if is_self_generated(m["sender"], m["subject"]):
+            continue  # her own reset / code / activation mail, not a response
         cls, confident, why = classify(m["subject"], m.get("body", ""))
         best, score, how = match_rows(rows, m["sender"], m["subject"], m.get("body", ""))
         if not best and not m["sender"]["ats"]:
