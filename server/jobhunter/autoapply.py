@@ -203,6 +203,22 @@ def _prior_detail(ws, label):
     return "; ".join(parts)
 
 
+def _posting_blocker(ws, row, folder):
+    """The posting itself rules her out (she needs H-1B sponsorship): reason string, else None."""
+    wa = (ws.profile() or {}).get("work_authorization", {}) or {}
+    if not str(wa.get("requires_sponsorship_now_or_future", "")).lower().startswith("y"):
+        return None
+    from .search import SPONSORSHIP_BLOCKERS, SPONSORSHIP_SKIP_REASON
+    jd = folder / "JD.md"
+    text = (jd.read_text(encoding="utf8", errors="ignore") if jd.exists() else "") + " " + \
+        str((load_json(folder / "job.json", {}) or {}).get("description") or "")
+    for p in SPONSORSHIP_BLOCKERS:
+        m = re.search(p, text, re.I)
+        if m:
+            return f"{SPONSORSHIP_SKIP_REASON} ['{m.group(0)[:70]}']"
+    return None
+
+
 def _company_answer(ws, label):
     """Answers that are right for ONE employer only (answer_bank.json -> "company_answers": {"humana": {label: answer}}),
     e.g. a bare "If yes, please explain." that follows the sponsorship question on that employer's form."""
@@ -651,6 +667,27 @@ def _needs(text):
     return [{k: (v[:12] if isinstance(v, list) else (v[:300] if isinstance(v, str) else v)) for k, v in q.items() if v not in (None, "", [])} for q in qs]
 
 
+def _needs_done(run, questions=None, **kw):
+    """needs_answers, except essay questions: those go to needs_claude with the question text (Claude writes them from
+    master_resume.json and records them as claude_from_master for this employer, then reruns apply)."""
+    questions = list(questions or [])
+    essays, rest = [], []
+    for q in questions:
+        lab = str(q.get("q") or "")
+        st = q.get("status")
+        if st == answers.ESSAY or (st in (None, answers.ASK) and not q.get("options") and lab and
+                                   answers.lookup(run.ws, lab).get("status") == answers.ESSAY):
+            essays.append({"q": lab[:600], **({"required": q["required"]} if "required" in q else {})})
+        else:
+            rest.append(q)
+    if essays and not rest and not kw.get("errors"):
+        kw.pop("how", None)
+        return run.done("needs_claude", detail=f"{len(essays)} essay question(s): write truthful answers from master_resume.json, "
+                        f"record_answer(..., source='claude_from_master', company='{run.row['company']}'), then run apply again",
+                        essays=essays, **kw)
+    return run.done("needs_answers", questions=rest, **({"essays": essays} if essays else {}), **kw)
+
+
 def _ticked(text):
     return [m.strip()[:120] for m in re.findall(r"TICKED \(standing consent\): ([^\n]+)", text or "")]
 
@@ -922,7 +959,7 @@ def workday(ws, run, submit):
             run.note("page errors: " + " | ".join(page_errors)[:300])
     ticked = _ticked(text)
     if _needs(text):
-        return run.done("needs_answers", questions=_needs(text), consents_ticked=ticked,
+        return _needs_done(run, questions=_needs(text), consents_ticked=ticked,
                         how="record each answer (record_answer / `jobhunter record`), then run apply again - it resumes on this step")
     if "AT REVIEW" not in text:
         return run.done("needs_claude", detail=_tail(text), page_errors=page_errors, consents_ticked=ticked)
@@ -983,10 +1020,16 @@ GH_OPTIONAL_DATES = r"""      // optional date parts (education "Start date year
 """
 
 
+GH_TICK_OLD = "a.status === 'ok' && /^(checked|yes|true)$/i.test(String(a.answer)) && a.source !== 'claude_default'"
+GH_TICK_NEW = "a.status === 'ok' && (a.tick || (/^(checked|yes|true)$/i.test(String(a.answer)) && a.source !== 'claude_default'))"
+
+
 def gh_fill_text(src):
-    """The workspace's gh_fill.js with the plugin's guards inserted (no-op when the anchor line is not found)."""
+    """The workspace's gh_fill.js with the plugin's guards inserted (no-op when the anchor line is not found):
+    optional dates left blank; consent / acknowledgement boxes ticked when the answer server says tick (consent_policy)."""
     if GH_ANCHOR in src and "optional date left blank" not in src:
         src = src.replace(GH_ANCHOR, GH_OPTIONAL_DATES + GH_ANCHOR, 1)
+    src = src.replace(GH_TICK_OLD, GH_TICK_NEW)
     return src
 
 
@@ -1013,7 +1056,7 @@ def greenhouse(ws, run, submit):
     run.note(f"filled {len(r.get('filled') or [])} fields")
     needs = [{k: (v[:12] if isinstance(v, list) else v) for k, v in q.items() if v not in (None, "", [])} for q in (r.get("needs_user") or [])]
     if needs or r.get("errors"):
-        return run.done("needs_answers", questions=needs, errors=[str(e)[:160] for e in (r.get("errors") or [])][:8],
+        return _needs_done(run, questions=needs, errors=[str(e)[:160] for e in (r.get("errors") or [])][:8],
                         how="record answers (or fill the checkbox groups listed as FIELDSET in the browser), then run apply again")
     rv = run.page(text=_review_script(ws, "gh_review.js", run), name="review") or {}
     res, probs = _final_check(ws, run)
@@ -1078,7 +1121,7 @@ def ashby(ws, run, submit):
     run.note(f"filled {len(r.get('filled') or [])} fields")
     needs = [{k: (v[:12] if isinstance(v, list) else v) for k, v in q.items() if v not in (None, "", [])} for q in (r.get("needs_user") or [])]
     if needs or r.get("errors"):
-        return run.done("needs_answers", questions=needs, errors=[str(e)[:160] for e in (r.get("errors") or [])][:8],
+        return _needs_done(run, questions=needs, errors=[str(e)[:160] for e in (r.get("errors") or [])][:8],
                         how="record answers, then run apply again: it continues on the open form")
     rev = (RUNNER / "ash_review.js").read_text(encoding="utf8")
     for k, v in (("__FOLDER__", run.folder.name), ("__COMPANY__", _js(run.row["company"])), ("__TITLE__", _js(run.row["title"])), ("__JOBID__", run.row["job_id"])):
@@ -1129,6 +1172,10 @@ def apply(ws, target, submit=None):
     folder = ws.root / (row.get("folder") or "").replace("\\", "/")
     if not row.get("folder") or not (folder / "tailored.json").exists():
         return {"status": "error", **base, "detail": "no tailored application folder - tailor first"}
+    why_not = _posting_blocker(ws, row, folder)
+    if why_not:  # "can't sponsor or accept H-1B" / "permanent work authorization required": not eligible, skip it
+        ws.set_fields(row["job_id"], status="skipped", notes="; ".join(x for x in (row.get("notes", ""), f"apply: {why_not}") if x)[:400])
+        return {"status": "not_eligible", **base, "detail": why_not}
     run = Run(ws, row, folder)
     _CTX.clear()  # one process can apply to several jobs (apply-queue): nothing carries over
     answers.CONTEXT["company"] = row["company"]  # company-scoped answer-bank entries

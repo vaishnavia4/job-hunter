@@ -74,13 +74,16 @@ def run(ws, status="tailored", limit=None, submit=None, log=print, apply_fn=None
         elif st == "ready":
             out["ready"].append(item)
         elif st == "needs_answers":
-            out["needs_answers"].append({**item, "questions": res.get("questions") or [], "errors": res.get("errors") or []})
+            out["needs_answers"].append({**item, "questions": res.get("questions") or [], "errors": res.get("errors") or [],
+                                         **({"essays": res["essays"]} if res.get("essays") else {})})
         elif st == "blocked":
             out["blocked"].append({**item, "detail": str(res.get("detail") or "")[:300]})
         elif st == "needs_claude":
-            out["needs_claude"].append({**item, "detail": str(res.get("detail") or "")[:300]})
+            out["needs_claude"].append({**item, "detail": str(res.get("detail") or "")[:300], **({"essays": res["essays"]} if res.get("essays") else {})})
         elif st == "closed":
             out["skipped"].append({**item, "reason": "posting closed"})
+        elif st == "not_eligible":
+            out["skipped"].append({**item, "reason": str(res.get("detail") or "posting rules out sponsorship")[:200]})
         else:
             if st == "rate_limited":
                 wd_stopped = True
