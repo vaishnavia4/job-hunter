@@ -16,13 +16,18 @@
       "patterns": [
         "authori[sz]ed to work .{0,60}(ongoing|indefinite|permanent) (and )?(indefinite )?basis",
         "unrestricted",
-        "unlimited duration"
+        "unlimited duration",
+        "permanent(ly)? (authori[sz]ed|eligible|able|allowed|permitted) to work",
+        "(authori[sz]ed|eligible|permitted) to work (in [a-z .]{2,30} )?(on a )?permanent(ly)?",
+        "permanent (work|employment) (authori[sz]ation|eligibility|status|permit)",
+        "permanent right to work",
+        "(have|hold|possess) permanent (u\\.?s\\.? )?(work )?authori[sz]ation"
       ],
       "type": "yes_no",
       "profile_key": "work_authorization.unrestricted_authorization",
       "options_hint": [],
       "option_strategy": "",
-      "notes": "",
+      "notes": " 'Permanently authorized' = permanent/unrestricted: H-1B is temporary -> No (2026-12-27).",
       "requires_context": true
     },
     {

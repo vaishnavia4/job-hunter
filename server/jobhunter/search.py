@@ -26,7 +26,15 @@ SPONSORSHIP_BLOCKERS = [
     r"authorized to work .{0,40}without .{0,20}sponsorship",
     r"not (be )?(offering|providing|supporting) .{0,80}(sponsor|visa)",
     r"(no|not .{0,30}) (sponsorship ?/ ?)?transfer(ring)? (of )?(a |an )?(h-?1b|visa)",
+    # "we can't sponsor or accept H-1B" / "unable to accept H-1B transfers" / "permanent work authorization required"
+    r"(can'?t|can ?not|cannot|unable to|not able to|will not|won'?t|do(es)? not|are not able to) (sponsor|accept|support|consider|transfer)"
+    r"( or (sponsor|accept|support|consider|transfer))?( (candidates|applicants) (on|with|holding|requiring))? (an? |any )?(h-?1b|visa|temporary)",
+    r"permanent (u\.?s\.? )?(work|employment) authori[sz]ation (is )?(required|needed|necessary|mandatory)",
+    r"(require|requires|required|must (have|hold|possess)) (a )?permanent (u\.?s\.? )?(work|employment) authori[sz]ation",
+    r"must be permanently authori[sz]ed to work",
+    r"(require|requires|required|must have) (unrestricted|permanent) (right|authori[sz]ation) to work",
 ]
+SPONSORSHIP_SKIP_REASON = "hard_skip: no sponsorship / permanent work authorization required"
 CITIZENSHIP_BLOCKERS = [
     r"u\.?s\.? citizens? only", r"must be a u\.?s\.? citizen", r"u\.?s\.? citizenship (is )?required",
     r"requires? u\.?s\.? citizenship", r"citizenship (is )?(required|mandatory)",
@@ -389,7 +397,10 @@ def hard_skip_rules(ws: Workspace, cfg):
             except re.error:
                 continue
         return out
-    return build("title_hard_skip"), build("hard_skip_patterns")
+    jd = build("hard_skip_patterns")
+    if flags["needs_sponsorship"]:  # built in: postings that rule out H-1B / need permanent authorization
+        jd += [(re.compile(p, re.I), SPONSORSHIP_SKIP_REASON) for p in SPONSORSHIP_BLOCKERS]
+    return build("title_hard_skip"), jd
 
 
 def hard_skip_reason(rules, title, desc):
