@@ -291,7 +291,12 @@
         "eligible to work in the (united states|u\\.?s\\.?)",
         "lawful(ly)? (authori[sz]ation|authori[sz]ed)",
         "authori[sz]ed to work in the country",
-        "eligible to work legally"
+        "eligible to work legally",
+        "proof of (your )?(identity and )?(employment |work )?(eligibility|authori[sz]ation)",
+        "\\bi-?9\\b",
+        "employment eligibility verification",
+        "eligib\\w* (to|for) (work|employment)",
+        "(provide|submit|present) (documentation|documents|proof)\\b.{0,60}\\b(eligib|authori[sz])"
       ],
       "type": "yes_no",
       "profile_key": "work_authorization.authorized_to_work_in_us",

@@ -490,7 +490,9 @@ def _skill_years(ws, text, prof):
     m = re.search(r"(with|in|using|of) ([a-z0-9 .#+/-]{2,40})", norm(text))
     if not m:
         return None
-    skill = re.sub(r"\b(experience|do you have|years?)\b", "", m.group(2)).strip(" ?.")
+    skill = re.sub(r"\b(experience|do you have|years?|total|professional|relevant|overall|work|of|the|in|industry)\b", "", m.group(2)).strip(" ?.")
+    if len(skill) < 2:  # "Years of experience": no skill named ("" matched every key and gave a skill's years)
+        return None
     exp = prof.get("experience", {}) or {}
     table = dict(exp.get("skill_years", {}) or {})
     for k, v in exp.items():
@@ -680,6 +682,7 @@ def _fresh_date(answer, days=14):
 YESNO_Q_RX = re.compile(r"^(are|do|does|did|have|has|had|will|would|can|could|is|was|were|should|may|might|shall|if|please confirm|confirm)\b"
                         r"|\byes or no\b|\(y/n\)|\byes/no\b")
 FREE_TEXT_TOPICS = (
+    ("referral", re.compile(r"\brefer(red|ral|rer|ring)\b|\breferred by\b")),
     ("country", re.compile(r"\bcountry\b|\bnation\b")),
     ("metro", re.compile(r"\bmetro(politan)?\b|nearest (major )?(city|metro|hub)|closest (major )?(city|metro)")),
     ("city", re.compile(r"\bcity\b|\btown\b|where .{0,20}(located|based|live|reside)|\blocation\b")),
@@ -709,8 +712,13 @@ def free_text_answer(ws, prof, label):
             if alt.get("status") == STATUS_OK and not re.match(r"(yes|no)\b", norm(str(alt.get("answer") or ""))):
                 return str(alt["answer"]), alt.get("source") or "answer bank: current_location"
             return (", ".join(x for x in (pers.get("city"), pers.get("state")) if x) or None, "profile:personal.city/state")
+        if topic == "referral":
+            ref = norm(str((prof.get("standard_answers", {}) or {}).get("referred_by_employee") or ""))
+            return ("N/A", "profile:standard_answers.referred_by_employee") if ref.startswith("no") else (None, None)
         if topic == "years":
             y = _skill_years(ws, label, prof)
+            if y in (None, ""):
+                y = total_years(ws)  # from the earliest start date in the master resume
             if y in (None, ""):
                 exp = prof.get("experience", {}) or {}
                 y = exp.get("years_total")
@@ -719,6 +727,20 @@ def free_text_answer(ws, prof, label):
             m = re.search(r"\d+(\.\d+)?", str(y or ""))
             return (m.group(0) if m else None, "profile:experience years")
     return None, None
+
+
+FULL_ADDRESS_RX = re.compile(r"\baddress\b")
+ADDRESS_PART_RX = re.compile(r"e-?mail|\bweb|url|\bip\b|line ?[12]|street|apartment|\bapt\b|suite|unit|ship|billing|mailing address line"
+                             r"|work address|employer|company|school|previous|prior|former|^(do|does|did|is|are|have|has|will|would|can)\b")
+
+
+def full_address(prof):
+    """'12 Main St, Lakewood, Colorado 80226' from profile.personal (None when no street)."""
+    p = prof.get("personal", {}) or {}
+    if not p.get("address_line1"):
+        return None
+    tail = " ".join(x for x in (str(p.get("state") or ""), str(p.get("zip") or "")) if x)
+    return ", ".join(x for x in (str(p["address_line1"]), str(p.get("city") or ""), tail) if x)
 
 
 # ---------------------------------------------------------------- work authorization for a country other than the US
@@ -764,6 +786,12 @@ def lookup(ws, question_text, options=None):
     text = str(question_text or "")
     same_q = lambda: [a for a in load_answers(ws).get("answers", []) if a.get("source") in ("user_correction", "user_filled")
                       and pnorm(a.get("example", "")) == pnorm(text)]
+    # an "Address" text box gets the whole address, not one part (Greenhouse got the ZIP only)
+    if not options and FULL_ADDRESS_RX.search(norm(text)) and not ADDRESS_PART_RX.search(norm(text)) and not same_q():
+        full = full_address(prof)
+        if full:
+            return {"question": question_text, "question_id": "address_full", "status": STATUS_OK, "answer": full, "option": None,
+                    "confidence": 0.9, "source": "profile:personal (street, city, state, zip)", "note": "full address"}
     # work authorization for ANOTHER country ("authorized to work in Canada?") never gets the US answer
     fa = foreign_auth_answer(prof, text)
     if fa and not same_q():
@@ -817,6 +845,13 @@ def lookup(ws, question_text, options=None):
         elif re.match(r"(what|which|where|how|when|who|name|list|enter|provide|specify)\b", norm(text)) or any(rx.search(norm(text)) for _, rx in FREE_TEXT_TOPICS):
             res = {**res, "status": ASK, "answer": None, "confidence": 0.2,
                    "note": (res.get("note") or "") + " | free-text field would get a bare Yes/No - ask the user"}
+    # total years of experience: computed from the earliest start date in the master resume (the stored profile number
+    # goes stale: 6 was typed in Dec 2026 for a Jun 2018 start), unless the user answered it herself
+    if res.get("question_id") == "years_total" and res.get("source") not in ("user_correction", "user_filled"):
+        ty = total_years(ws)
+        if ty is not None:
+            res = {**res, "status": STATUS_OK, "answer": str(ty), "source": "master_resume: earliest start date", "confidence": 0.9}
+            res = _with_option(res, options, None, "") if options else res
     # an unanswered free-text field asking for a place or a number: the profile has it
     if not options and res.get("status") == ASK and not YESNO_Q_RX.search(norm(text)) and len(norm(text)) < 80 \
             and not is_ai_agent_question(text):
@@ -860,6 +895,32 @@ def _lookup_main(ws, question_text, options=None):
                 alt["note"] = (alt.get("note") or "") + " [long label: topic taken from the option list]"
                 return alt
     return res
+
+
+MONTHS_FULL = {m: i + 1 for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split())}
+
+
+def total_years(ws, today_=None):
+    """Whole years since the earliest experience start date in master_resume.json ('Jun 2018 - Oct 2020' -> 8 in Dec 2026).
+    None when no date can be read."""
+    starts = []
+    for e in ((ws.master() or {}).get("experience") or []):
+        for v in (e.get("start"), e.get("start_date"), str(e.get("dates") or "").split("-")[0].split("\u2013")[0]):
+            m = re.search(r"([A-Za-z]{3})[a-z]*\.?\s+(\d{4})|(\d{1,2})/(\d{4})|(\d{4})-(\d{2})", str(v or ""))
+            if not m:
+                continue
+            if m.group(1) and m.group(1).lower() in MONTHS_FULL:
+                starts.append((int(m.group(2)), MONTHS_FULL[m.group(1).lower()]))
+            elif m.group(3):
+                starts.append((int(m.group(4)), int(m.group(3))))
+            elif m.group(5):
+                starts.append((int(m.group(5)), int(m.group(6))))
+            break
+    if not starts:
+        return None
+    y, mo = min(starts)
+    t = today_ or date.today()
+    return (t.year - y) - (1 if t.month < mo else 0)
 
 
 def _lookup_one(ws, question_text, options=None):

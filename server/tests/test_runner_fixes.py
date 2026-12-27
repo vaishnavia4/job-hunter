@@ -500,3 +500,91 @@ def test_your_browser(ws):
     assert "answer 160000" in md                       # posting minimum above the stored 140000
     assert "Gamma - DevOps" in md.split("## Other blocked jobs")[1]
     assert "Eps" not in md and "password" not in md.lower().split("## other")[0].replace("password reset", "")
+
+
+# ---- runner-fixes-2
+def _with_master_dates(ws):
+    m = ws.master() or {}
+    m["experience"] = [{"company": "Contoso LLC", "title": "Engineer", "location": "Denver, CO", "dates": "Apr 2024 - Present"},
+                       {"company": "Fabrikam (Client: X)", "title": "Dev", "location": "Remote", "dates": "Jun 2018 - Oct 2020"}]
+    save_json(ws.profile_dir / "master_resume.json", m)
+    return m
+
+
+def test_total_years_from_earliest_start(ws):
+    _with_master_dates(ws)
+    assert answers.total_years(ws, date(2026, 12, 27)) == 8
+    assert answers.total_years(ws, date(2026, 5, 1)) == 7
+    p = ws.profile()
+    p["experience"] = {"years_total": 6, "years_terraform": 5}
+    save_json(ws.profile_dir / "profile.json", p)
+    assert L(ws, "Years of experience")["answer"] == str(answers.total_years(ws))
+    assert L(ws, "How many years of professional experience do you have?")["answer"] == str(answers.total_years(ws))
+    assert L(ws, "Years of experience with Terraform")["answer"] == "5"
+
+
+def test_referral_free_text(ws):
+    p = ws.profile()
+    p.setdefault("standard_answers", {})["referred_by_employee"] = "No"
+    save_json(ws.profile_dir / "profile.json", p)
+    for q in ("Referral", "Who referred you?", "Referred by"):
+        assert L(ws, q)["answer"] == "N/A", q
+
+
+def test_full_address(ws):
+    p = ws.profile()
+    p["personal"]["address_line1"] = "12 Main St"
+    save_json(ws.profile_dir / "profile.json", p)
+    assert L(ws, "Address")["answer"] == "12 Main St, Lakewood, Colorado 80226"
+    assert L(ws, "Home address")["answer"] == "12 Main St, Lakewood, Colorado 80226"
+    assert L(ws, "Address Line 1")["answer"] != "12 Main St, Lakewood, Colorado 80226"
+    assert "Main St" not in str(L(ws, "Email address").get("answer"))
+
+
+@pytest.mark.parametrize("q", ["Can you provide proof of eligibility to work in the United States?",
+                               "If hired, can you provide proof of identity and eligibility to work (Form I-9)?",
+                               "Are you able to complete the I-9 employment eligibility verification?"])
+def test_eligibility_questions_are_us_work_auth(ws, q):
+    assert answers.match_question(q)["id"] == "legally_authorized"
+    assert L(ws, q, ["Yes", "No"])["option"] == "Yes"
+    v = answers.verify_form(ws, [{"label": q, "value": "Yes", "required": True}])
+    assert not (v["mismatches"] or v["unknown"]), v
+
+
+EXP_SRC = """async (page) => {
+  const jobs = [
+    { t: 'Engineer', c: 'Contoso LLC', l: 'Highlands Ranch, Colorado', from: '042024', cur: true, d: 'x' },
+    { t: 'Dev', c: 'Fabrikam (Client: X)', l: 'Clanton, Alabama', from: '062018', to: '102020', d: 'y' },
+    { t: 'Other', c: 'Unknown Co', l: 'Keep, Me', from: '012017', to: '022018', d: 'z' },
+  ];
+  const pick = async (names) => names[0];
+  const WE = await pick(['Work Experience', 'Work History (Optional)', 'Work History']);
+  return WE;
+}"""
+
+
+def test_exp_text_locations_and_section(ws, tmp_path):
+    from jobhunter import autoapply
+    out = autoapply.exp_text(EXP_SRC, _with_master_dates(ws))
+    assert "l: 'Denver, CO'" in out and "l: 'Remote'" in out and "l: 'Keep, Me'" in out
+    assert "Clanton" not in out and "Highlands Ranch" not in out
+    assert autoapply.WD_WE_ANCHOR not in out and "employment history" in out
+    assert autoapply.exp_text("no anchors", {}) == "no anchors"
+    f = tmp_path / "e.mjs"
+    f.write_text("const f = (" + out + ");\n", encoding="utf-8")
+    import shutil
+    import subprocess
+    if shutil.which("node"):
+        r = subprocess.run(["node", "--check", str(f)], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+
+
+def test_we_section_name_regex():
+    import re
+    from jobhunter import autoapply
+    assert "(professional |work |employment |relevant )?(experience|history|employment history)" in autoapply.WD_WE_FIND
+    js_rx = re.compile(r"^(professional |work |employment |relevant )?(experience|history|employment history)( \(optional\))?$", re.I)
+    for n in ("Professional Experience", "Work Experience", "Experience", "Employment History", "Professional Experience (Optional)"):
+        assert js_rx.search(n), n
+    for n in ("Education", "Work Experience 1"):
+        assert not js_rx.search(n), n
