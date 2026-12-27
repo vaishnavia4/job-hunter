@@ -116,17 +116,51 @@ Answer "skip" ONLY when a SKIP_RULE clearly applies or the job is clearly a diff
 list as a main skill). When in doubt, answer "apply": a second, careful screening follows."""
 
 
+SKILLS_BUDGET = 4000  # characters for the skill names in the prescreen prompt (about 1k tokens)
+NOTE_RX = re.compile(r"\s*\((?=[^)]*\b(confirmed|added|per|verified|asked|pending|note)\b)[^)]*\)", re.I)
+
+
+def skill_names(skills, budget=SKILLS_BUDGET):
+    """Every skill name in the master resume, names only (no JSON, no category keys), deduplicated, as one compact
+    comma list. Bookkeeping notes like "(confirmed by X 2026-12-26)" are dropped. Over budget: parenthetical details
+    go first, then long names are shortened; a name is never dropped unless even that does not fit."""
+    names, seen = [], set()
+
+    def walk(v):
+        if isinstance(v, dict):
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x)
+        elif isinstance(v, str):
+            n = re.sub(r"\s+", " ", NOTE_RX.sub("", v)).strip(" ,;")
+            if n and n.lower() not in seen:
+                seen.add(n.lower())
+                names.append(n)
+    walk(skills or {})
+    text = ", ".join(names)
+    if len(text) > budget:
+        text = ", ".join(dict.fromkeys(re.sub(r"\s*\([^)]*\)", "", n).strip() or n for n in names))
+    if len(text) > budget:
+        text = ", ".join(dict.fromkeys(n[:28] for n in text.split(", ")))
+    if len(text) > budget:
+        cut = text[:budget].rsplit(", ", 1)[0]
+        text = cut + f" (+{len(text.split(', ')) - len(cut.split(', '))} more)"
+    return text
+
+
 def _summary(master):
-    """A few hundred tokens that describe the candidate well enough for a first screen."""
+    """A compact candidate description for the first screen: headline, summary, roles, ALL skill names, certifications.
+    (The skills used to be a JSON dump cut at 1500 characters: later skills such as Encompass never reached the
+    prescreen, which then skipped jobs that asked for them.)"""
     exp = master.get("experience") or []
-    skills = master.get("skills") or {}
-    flat = json.dumps(skills, ensure_ascii=False)
     return "\n".join([
-        "Headline: " + str(master.get("headline") or ""),
-        "Summary: " + str(master.get("summary") or "")[:700],
+        "Headline: " + str(master.get("headline") or master.get("headline_default") or ""),
+        "Summary: " + str(master.get("summary") or master.get("summary_default") or "")[:700],
         "Roles: " + "; ".join(f"{e.get('title')} at {e.get('company')}" for e in exp),
-        "Skills: " + flat[:1500],
-        "Certifications: " + ", ".join(map(str, master.get("certifications") or [])),
+        "Skills: " + skill_names(master.get("skills") or {}),
+        "Certifications: " + ", ".join(str(c.get("name") if isinstance(c, dict) else c) for c in (master.get("certifications") or [])),
     ])
 
 
