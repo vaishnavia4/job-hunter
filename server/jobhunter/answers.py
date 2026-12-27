@@ -319,6 +319,79 @@ def _entry_usable(a, label, options=None):
     return True
 
 
+# Answer-bank source policy (runner + MCP lookups):
+#   TRUSTED_SOURCES   - learned answers used first: her corrections / fills, profile facts, standing-consent policy
+#                       entries, facts copied from profile.json or master_resume.json
+#   FALLBACK_SOURCES  - Claude-written entries (inferred from a posting, essays written from master_resume.json): used
+#                       only when nothing else answers, never for work authorization / EEO, essays only for the employer
+#                       the essay was written for (its pattern names it, or "company")
+TRUSTED_SOURCES = ("user_correction", "user_filled", "profile_fact", "policy", "profile", "master_resume")
+FALLBACK_SOURCES = ("inferred", "claude_from_master")
+NO_FALLBACK_CATEGORIES = ("work_authorization", "eeo", "voluntary_disclosures")
+CONSENT_RX = re.compile(r"privacy (notice|policy|statement)|data (protection|processing|privacy)|personal (data|information)|\bgdpr\b"
+                        r"|\bccpa\b|terms (and|&) conditions|terms of (use|service)|candidate (privacy|consent)|applicant privacy"
+                        r"|retain my (data|information|application)|(store|storing|retention of|process(ing)?) (of )?my (personal )?(data|information)"
+                        r"|i (have read|acknowledge|consent|agree|accept)\b|by (checking|submitting|clicking)\b")
+CONSENT_EXCLUDE_RX = re.compile(r"\bai\b|artificial intelligence|automated (decision|screening|tools?)|machine learning|\bsms\b|text messag"
+                                r"|marketing|newsletter|arbitration|background check|drug|credit check|withdraw|do not (consent|agree)")
+AFFIRM_OPT_RX = re.compile(r"^(yes|i agree|agree|i accept|accept|i acknowledge|acknowledged?|i consent|consent|confirm(ed)?|i confirm"
+                           r"|i have read|i understand|understood|ok|okay|checked|true)\b")
+ESSAY_RX = re.compile(r"^(why|describe|tell us|explain|share|walk us|how (would|do|did) you|what (excites|interests|motivates|draws)"
+                      r"|what (is|was|are) (your|the) (biggest|proudest|greatest|most)|give (us )?an example|please (describe|explain|share|tell))"
+                      r"|\bin \d+[- ]?\d* (words|sentences)\b|cover letter|\bessay\b")
+
+
+def _tick_ids():
+    return {q["id"] for q in (_bank().get("questions") or []) if q.get("type") == "user_must_tick" or q["id"] in ("privacy_ack", "sms_consent")}
+
+
+def is_consent_question(text):
+    """A privacy-notice / data-processing / terms consent or acknowledgement (her standing consent covers these).
+    Employer AI-screening consents, SMS/marketing, arbitration and background checks are not included."""
+    t = norm(text)
+    return bool(CONSENT_RX.search(t)) and not CONSENT_EXCLUDE_RX.search(t) and not is_ai_agent_question(text)
+
+
+def consent_answer(prof, text, options=None):
+    """Standing consent (profile consent_policy.terms_and_conditions = preauthorized) -> lookup-style dict, else None."""
+    pol = str(((prof or {}).get("consent_policy") or {}).get("terms_and_conditions", "ask"))
+    if not pol.startswith("preauthorized") or not is_consent_question(text):
+        return None
+    opt = None
+    if options:
+        aff = [o for o in options if AFFIRM_OPT_RX.match(norm(str(o))) and not NEG_RX.search(norm(str(o)))]
+        if len(aff) != 1:
+            return None
+        opt = aff[0]
+    return {"question": text, "question_id": "consent_policy", "status": STATUS_OK, "answer": "Yes", "option": opt,
+            "confidence": 0.9, "source": "consent_policy", "consent": True, "tick": True,
+            "note": "Ticked under her standing consent (profile consent_policy.terms_and_conditions); list it in the report."}
+
+
+def is_essay_question(text):
+    t = norm(text)
+    return len(t) > 15 and bool(ESSAY_RX.search(t))
+
+
+def _fallback_entry(ws, question_text, options=None):
+    """Claude-written bank entry (FALLBACK_SOURCES) for this label, or None."""
+    t = norm(question_text)
+    canon = match_question(question_text)
+    if canon and canon.get("category") in NO_FALLBACK_CATEGORIES:
+        return None
+    co = company_words(CONTEXT.get("company"))
+    for a in reversed(load_answers(ws).get("answers", [])):
+        if a.get("source") in FALLBACK_SOURCES and a.get("patterns") and a.get("answer") not in (None, "") \
+                and _match_any(a["patterns"], t) and _entry_usable(a, question_text, options):
+            if canon and canon.get("type") == "per_job_essay" and not a.get("company"):
+                # "Why do you want to work here?" was written for one employer: reuse it only for that employer
+                said = set(re.findall(r"[a-z0-9&]+", " ".join([str(a.get("note") or ""), str(a.get("example") or "")] + a["patterns"]).lower()))
+                if not co or co[0] not in said:
+                    continue
+            return a
+    return None
+
+
 def match_question(text):
     """Return the first canonical question whose patterns match the normalized label (or None)."""
     t = norm(text)
@@ -859,6 +932,39 @@ def foreign_auth_answer(prof, text):
 
 
 def lookup(ws, question_text, options=None):
+    res = _lookup_policy(ws, question_text, options)
+    ans = norm(str(res.get("answer") or ""))
+    if res.get("status") == STATUS_OK and not options and (res.get("source") == "consent_policy" or (
+            (is_consent_question(question_text) or res.get("question_id") in _tick_ids())
+            and AFFIRM_OPT_RX.match(ans) and not NEG_RX.search(ans))):
+        # a consent / acknowledgement checkbox answered "I acknowledge", "I agree", "Acknowledge/Confirm": tick it
+        res = {**res, "tick": True}
+    return res
+
+
+def _lookup_policy(ws, question_text, options=None):
+    ws = ws if isinstance(ws, Workspace) else Workspace(ws)
+    res = _lookup_core(ws, question_text, options)
+    if res.get("status") in (ASK, TICK, AMBIG) or (res.get("status") == STATUS_OK and options and not res.get("option")
+                                                    and is_consent_question(question_text)):
+        ca = consent_answer(ws.profile() or {}, question_text, options)
+        if ca:
+            return ca
+    if res.get("status") in (ASK, ESSAY):
+        a = _fallback_entry(ws, question_text, options)
+        if a:
+            alt = {**res, "question_id": a.get("id") or res.get("question_id"), "answer": a["answer"], "source": a["source"],
+                   "confidence": 0.8, "status": STATUS_OK, "note": (a.get("note") or "") + f" [{a['source']} entry]"}
+            alt = _with_option(alt, options, a.get("options_hint"), "")
+            if alt.get("status") == STATUS_OK and (not options or alt.get("option")):
+                return alt
+    if res.get("status") == ASK and not options and is_essay_question(question_text):
+        res = {**res, "status": ESSAY, "note": "Essay question: write a truthful, job-specific answer from master_resume.json, "
+                                                "record it (source claude_from_master, company=<employer>), then run apply again."}
+    return res
+
+
+def _lookup_core(ws, question_text, options=None):
     """Best answer for a question label (see _lookup_main), then meaning-based corrections:
     location fields never get Yes/No, Yes/No location questions come from the profile city/state, work-authorization
     statement lists are picked by meaning, and stale stored start dates move to today + 14 days."""
@@ -1023,7 +1129,7 @@ def _lookup_one(ws, question_text, options=None):
         return res
 
     # 1. learned answers (user corrections / user-filled) win
-    learned = [a for a in bank_ws.get("answers", []) if a.get("source") in ("user_correction", "user_filled", "profile_fact") and a.get("patterns")]
+    learned = [a for a in bank_ws.get("answers", []) if a.get("source") in TRUSTED_SOURCES and a.get("patterns")]
     canon = match_question(question_text)
     for a in reversed(learned):  # newest first
         if _match_any(a["patterns"], t) and _entry_usable(a, question_text, options):
@@ -1038,7 +1144,15 @@ def _lookup_one(ws, question_text, options=None):
             res.update(question_id=a.get("id") or q.get("id"), answer=a["answer"], source=a["source"], confidence=0.98,
                        status=TICK if a["answer"] == TICK else STATUS_OK, note=a.get("note", ""))
             hints = a.get("options_hint") or q.get("options_hint")
-            return _with_option(res, options, hints, q.get("option_strategy", ""))
+            out = _with_option(res, options, hints, q.get("option_strategy", ""))
+            if options and canon and a.get("id") != canon["id"] and out.get("status") != STATUS_OK \
+                    and not re.match(r"(yes|no)\b", norm(str(a.get("answer") or ""))):
+                # a learned free-text answer ("H-1B (valid through ...)") that fits none of the options of a canonical
+                # question ("unrestricted authorization?" Yes/No): let the canonical rule answer
+                res = {"question": question_text, "question_id": None, "status": ASK, "answer": None, "option": None,
+                       "confidence": 0.0, "source": None, "note": ""}
+                continue
+            return out
 
     q = match_question(question_text)
     if not q:
@@ -1063,8 +1177,12 @@ def _lookup_one(ws, question_text, options=None):
         return res
 
     # 2. workspace answer for this id (setup)
-    owns = [a for a in bank_ws.get("answers", []) if a.get("id") == q["id"] and a.get("answer") not in (None, "")]
-    own = owns[0] if owns else next((a for a in bank_ws.get("answers", []) if a.get("id") == q["id"]), None)
+    # Claude-written entries (inferred / claude_from_master) never answer work authorization or EEO, and rank last elsewhere
+    pool = [a for a in bank_ws.get("answers", []) if a.get("id") == q["id"]
+            and not (a.get("source") in FALLBACK_SOURCES and q.get("category") in NO_FALLBACK_CATEGORIES)]
+    pool.sort(key=lambda a: a.get("source") in FALLBACK_SOURCES)
+    owns = [a for a in pool if a.get("answer") not in (None, "")]
+    own = owns[0] if owns else (pool[0] if pool else None)
     if q.get("newest_answer_wins") and len(owns) > 1:
         # one personal answer whatever the wording (transgender / sexual orientation): the user's most recent
         # answer for this topic wins over an older id-level entry ("No" from Nov, "I don't wish to answer" from Dec)

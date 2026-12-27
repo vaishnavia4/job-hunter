@@ -82,7 +82,7 @@ async (page) => {
         }
         if (n === 1) {  // single consent / acknowledgement box
           const a = await ask(lab + (opts[0] && opts[0] !== lab ? ' ' + opts[0] : ''), null);
-          if (a.status === 'ok' && /^(checked|yes|true|i agree|agree)$/i.test(String(a.answer)) && a.source !== 'claude_default') { await boxes.first().check({ force: true }).catch(async () => { await boxes.first().click({ force: true }); }); out.filled.push(lab.slice(0, 80) + ' => ticked'); }
+          if (a.status === 'ok' && (a.tick || (/^(checked|yes|true|i agree|agree)$/i.test(String(a.answer)) && a.source !== 'claude_default'))) { await boxes.first().check({ force: true }).catch(async () => { await boxes.first().click({ force: true }); }); out.filled.push(lab.slice(0, 80) + ' => ticked'); }
           else if (required) out.needs_user.push({ q: lab, status: 'CHECKBOX', note: 'required box: handle per answer bank / consent policy' });
           else out.skipped.push(lab.slice(0, 80) + ' (optional box left unticked)');
           continue;
