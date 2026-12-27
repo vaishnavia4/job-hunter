@@ -471,3 +471,32 @@ def test_slow_mode_settings():
     b = search.slow_mode({})
     assert b.shared and b.min_gap == 60 and b.jitter == 30 and search.WD_BACKOFF is b
     search.WD_BACKOFF = search.Backoff(min_gap=1.5)
+
+
+# B. your-browser
+def test_your_browser(ws):
+    from jobhunter import yourbrowser
+    folder = ws.apps / "Acme_SRE"
+    folder.mkdir(parents=True)
+    (folder / "Resume_Jane_Doe_Acme.pdf").write_bytes(b"%PDF")
+    (folder / "CoverLetter_Jane_Doe_Acme.pdf").write_bytes(b"%PDF")
+    save_json(folder / "job.json", {"job_id": "lv:acme:1", "salary": "$160,000-$190,000"})
+    ws.save_tracker([
+        {"job_id": "lv:acme:1", "company": "Acme", "title": "SRE", "status": "blocked", "apply_url": "https://jobs.lever.co/acme/1",
+         "folder": "applications/Acme_SRE", "notes": ""},
+        {"job_id": "li:2", "company": "Beta Corp", "title": "Cloud Engineer", "status": "blocked", "url": "https://www.linkedin.com/jobs/view/2", "notes": "LinkedIn-only (no company site)"},
+        {"job_id": "wd:gamma:3", "company": "Gamma", "title": "DevOps", "status": "blocked", "notes": ""},
+        {"job_id": "gh:delta:4", "company": "Delta", "title": "Ops", "status": "blocked", "notes": ""},
+        {"job_id": "x:5", "company": "Eps", "title": "SRE", "status": "applied", "notes": "hCaptcha"},
+    ])
+    (ws.root / "BLOCKERS.md").write_text(
+        "# Blockers\n\n## Open\n\n### Acme — SRE — added 2026-12-26\n- hCaptcha on Lever submit; form filled. job_id lv:acme:1\n\n"
+        "### Gamma — DevOps\n- Password reset needed. wd:gamma:3\n\n## Resolved\n\n### Delta — Ops\n- Cloudflare check gh:delta:4\n", encoding="utf-8")
+    (ws.data / "new_blockers_2026-12-26.md").write_text("## Delta — Ops (gh:delta:4)\n- Sign in with Google required\n- RESOLVED nothing\n", encoding="utf-8")
+    res = yourbrowser.write(ws)
+    md = (ws.root / "YOUR_BROWSER.md").read_text(encoding="utf-8")
+    assert res["by_type"] == {"captcha": 1, "social_signin": 1, "linkedin_only": 1} and res["other_blocked"] == 1
+    assert "Resume_Jane_Doe_Acme.pdf" in md and "CoverLetter_Jane_Doe_Acme.pdf" in md and "https://jobs.lever.co/acme/1" in md
+    assert "answer 160000" in md                       # posting minimum above the stored 140000
+    assert "Gamma - DevOps" in md.split("## Other blocked jobs")[1]
+    assert "Eps" not in md and "password" not in md.lower().split("## other")[0].replace("password reset", "")
