@@ -50,7 +50,7 @@ function loadPlaywright() {
         if (!go) page = byJob(pages) || byHost(pages) || page;  // tab lost its name (confirmation page): this job's URL, else the only tab on the host
       }
     }
-    if (!page) page = byJob(pages) || byHost(pages) || pages[pages.length - 1] || await ctx.newPage();
+    if (!page) page = byJob(pages) || byHost(pages) || (host && [...pages].reverse().find(p => p.url().includes(host))) || pages[pages.length - 1] || await ctx.newPage();
     const samePage = u => u.split(/[?#]/)[0].replace(/\/$/, '') === go.split(/[?#]/)[0].replace(/\/$/, '') && (!go.includes('token=') || u === go);
     if (go && !(process.env.JH_KEEP && samePage(page.url()))) { await page.goto(go, { waitUntil: 'domcontentloaded', timeout: 60000 }); await page.waitForTimeout(2500); navigated = true; }
     if (tab) await page.evaluate(t => { window.name = t; }, tab).catch(() => {});
