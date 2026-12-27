@@ -22,6 +22,8 @@
   tailor <job_id|folder> [--model sonnet] [--level L]   one-call screen + tailor + build (prints measured cost)
   batch [--limit 10] [--model sonnet] [--no-submit]   tailor + apply the best new Workday/Greenhouse jobs, one summary
   apply <job_id|folder> [--no-submit]   token-free: sign in, fill, final-check, submit, track (one JSON result)
+  apply-queue [--status tailored] [--limit N] [--no-submit]   apply to every job with that status, one after another
+                                        (Workday last and spaced, max per company per day, never twice); one JSON summary
   final-check <review.json>    last pre-submit re-verification (fields, files, page text red flags)
   selfcheck                    compile every package module (syntax guard)
   responses [--days N] [--dry-run]  read employer replies in Gmail, classify, update tracker
@@ -81,6 +83,7 @@ def main(argv=None):
     ip = sub.add_parser("prep"); ip.add_argument("target", help="application folder or tracker job_id")
     tl = sub.add_parser("tailor"); tl.add_argument("target", help="tracker job_id or application folder"); tl.add_argument("--model", default="sonnet"); tl.add_argument("--level", choices=["auto", "low", "medium", "high"]); tl.add_argument("--force", action="store_true")
     bt = sub.add_parser("batch"); bt.add_argument("--limit", type=int, default=10); bt.add_argument("--model", default="sonnet"); bt.add_argument("--no-submit", action="store_true"); bt.add_argument("--any-location", action="store_true")
+    aq = sub.add_parser("apply-queue"); aq.add_argument("--status", default="tailored"); aq.add_argument("--limit", type=int); aq.add_argument("--no-submit", action="store_true", help="stop each job on the Review page after the final check")
     apl = sub.add_parser("apply"); apl.add_argument("target", help="tracker job_id or application folder"); apl.add_argument("--no-submit", action="store_true", help="stop on the Review page after the final check")
     a = ap.parse_args(argv)
 
@@ -185,6 +188,10 @@ def main(argv=None):
         res = autoapply.apply(ws, a.target, submit=False if a.no_submit else None)
         _p(res)
         sys.exit(0 if res.get("status") in ("applied", "ready") else 2)
+    elif a.cmd == "apply-queue":
+        from . import applyqueue
+        res = applyqueue.run(ws, status=a.status, limit=a.limit, submit=False if a.no_submit else None, log=lambda m: print(m, file=sys.stderr))
+        _p(res)
     elif a.cmd == "export":
         _p({"xlsx": ws.export_xlsx()})
     elif a.cmd == "final-check":
